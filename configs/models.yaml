@@ -1,0 +1,57 @@
+models:
+  qwen3-4b:
+    provider: ollama
+    model_name: "ollama/qwen3:4b-16k"
+    api_base: "http://localhost:11434"
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+    max_tokens: 16384
+    notes: "Configure Ollama context to 16k"
+
+  qwen3-8b:
+    provider: ollama
+    model_name: "ollama/qwen3:8b-16k"
+    api_base: "http://localhost:11434"
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+    max_tokens: 16384
+
+  devstral:
+    provider: ollama
+    model_name: "ollama/devstral:24b"
+    api_base: "http://localhost:11434"
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+    max_tokens: 32768
+
+  haiku:
+    provider: anthropic
+    model_name: "claude-haiku-4-5-20251001"
+    input_cost_per_1m: 0.80
+    output_cost_per_1m: 4.00
+    max_tokens: 8192
+
+  sonnet:
+    provider: anthropic
+    model_name: "claude-sonnet-4-5-20250929"
+    input_cost_per_1m: 3.00
+    output_cost_per_1m: 15.00
+    max_tokens: 8192
+
+  opus:
+    provider: anthropic
+    model_name: "claude-opus-4-6"
+    input_cost_per_1m: 15.00
+    output_cost_per_1m: 75.00
+    max_tokens: 8192
+
+  sonnet-escalation:
+    provider: anthropic
+    model_name: "claude-sonnet-4-5-20250929"
+    input_cost_per_1m: 3.00
+    output_cost_per_1m: 15.00
+    max_tokens: 8192
+
+pricing_notes: |
+  Costs are per 1M tokens as of Feb 2026.
+  Local models via Ollama are free (electricity only).

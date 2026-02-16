@@ -1,0 +1,33 @@
+[project]
+name = "coder42"
+version = "0.1.0"
+description = "Pareto-optimal LLM collaboration benchmark for SWE-bench"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "mini-swe-agent>=2.0.0",
+  "anthropic>=0.40.0",
+  "litellm>=1.50.0",
+  "datasets>=3.0.0",
+  "matplotlib>=3.9.0",
+  "pandas>=2.2.0",
+  "pyyaml>=6.0",
+  "rich>=13.0.0",
+]
+
+[project.scripts]
+coder42 = "coder42.cli:main"
+
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

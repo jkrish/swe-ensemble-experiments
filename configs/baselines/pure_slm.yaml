@@ -1,0 +1,21 @@
+experiment:
+  name: "pure_slm"
+  description: "Qwen3-4B with no guidance"
+
+executor:
+  model: qwen3-4b
+
+reviewer:
+  enabled: false
+
+escalation:
+  enabled: false
+
+loop:
+  max_inner_loops: 0
+  max_outer_loops: 2
+
+swebench:
+  dataset: "SWE-bench/SWE-bench_Verified"
+  split: "test"
+  environment: docker
