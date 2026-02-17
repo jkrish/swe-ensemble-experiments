@@ -108,9 +108,15 @@ class ReviewerModel:
     @staticmethod
     def parse_review_response(text: str) -> dict:
         candidate = text.strip()
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
+
+        def _try_load(s: str) -> dict | None:
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                return None
+
+        parsed = _try_load(candidate)
+        if parsed is None:
             match = re.search(r"\{.*\}", candidate, flags=re.DOTALL)
             if not match:
                 return {
@@ -119,9 +125,13 @@ class ReviewerModel:
                     "feedback": "Reviewer response was not valid JSON; revise with a concrete plan.",
                     "key_hint": "Return strict JSON response.",
                 }
-            try:
-                parsed = json.loads(match.group(0))
-            except json.JSONDecodeError:
+            json_block = match.group(0)
+            parsed = _try_load(json_block)
+            if parsed is None:
+                # Some local models emit invalid escapes like \A, \Z, \w in JSON strings.
+                repaired = re.sub(r"(?<!\\)\\([A-Za-z])", r"\\\\\1", json_block)
+                parsed = _try_load(repaired)
+            if parsed is None:
                 return {
                     "verdict": "revise",
                     "confidence": 0.0,

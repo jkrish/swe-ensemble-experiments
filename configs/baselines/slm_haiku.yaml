@@ -1,6 +1,7 @@
 experiment:
   name: "slm_haiku"
   description: "Qwen3-4B executor with Haiku guidance"
+  prompt_profile: "guided"
 
 executor:
   model: qwen3-4b

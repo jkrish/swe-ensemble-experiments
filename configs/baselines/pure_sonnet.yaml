@@ -1,6 +1,7 @@
 experiment:
   name: "pure_sonnet"
   description: "Pure Sonnet execution"
+  prompt_profile: "standard"
 
 executor:
   model: sonnet

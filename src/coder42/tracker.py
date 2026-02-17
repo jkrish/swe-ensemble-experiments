@@ -30,6 +30,8 @@ class TaskMetrics:
     wall_time_seconds: float = 0.0
     reviewer_verdicts: list[str] = field(default_factory=list)
     reviewer_confidences: list[float] = field(default_factory=list)
+    plan_texts: list[str] = field(default_factory=list)
+    reviewer_feedbacks: list[str] = field(default_factory=list)
     test_results: list[bool] = field(default_factory=list)
     difficulty: str = "unknown"
     repo: str = "unknown"
@@ -71,6 +73,12 @@ class TaskTracker:
         self._current.reviewer_input_tokens += in_tokens
         self._current.reviewer_output_tokens += out_tokens
         self._current.reviewer_cost_usd += cost_usd
+
+    def log_plan_and_feedback(self, plan: str, feedback: str) -> None:
+        if not self._current:
+            return
+        self._current.plan_texts.append(plan)
+        self._current.reviewer_feedbacks.append(feedback)
 
     def log_executor_tokens(self, in_tokens: int, out_tokens: int, cost_usd: float) -> None:
         if not self._current:

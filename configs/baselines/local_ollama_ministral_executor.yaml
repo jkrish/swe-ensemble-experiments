@@ -1,0 +1,17 @@
+model:
+  model_name: "ollama/ministral-3:3b"
+  model_class: "litellm_textbased"
+  cost_tracking: "ignore_errors"
+  model_kwargs:
+    api_base: "http://localhost:11434"
+    temperature: 0.0
+    drop_params: true
+    extra_body:
+      think: false
+
+agent:
+  step_limit: 30
+  cost_limit: 0.0
+
+environment:
+  environment_class: docker

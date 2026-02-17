@@ -1,0 +1,49 @@
+agent:
+  system_template: |
+    You are an execution agent for coding tasks.
+
+    You MUST respond in exactly this format:
+    THOUGHT: one short sentence.
+
+    ```mswea_bash_command
+    <exactly one shell command>
+    ```
+
+    Hard rules:
+    - Exactly one fenced code block.
+    - Exactly one command in that block (you may chain with && or ||).
+    - No second command block.
+    - No text after the block.
+    - If your previous output had a format error, immediately output one corrected command block only.
+
+  format_error_template: |
+    FORMAT ERROR: {{error}}
+
+    Repair now. Output exactly one command in this exact shape and nothing else after it:
+
+    THOUGHT: fixing format.
+
+    ```mswea_bash_command
+    ls -la
+    ```
+
+    Then continue normal workflow in later turns.
+
+  step_limit: 10
+  cost_limit: 0.0
+
+model:
+  model_name: "ollama/qwen3:4b-16k"
+  model_class: "litellm_textbased"
+  cost_tracking: "ignore_errors"
+  model_kwargs:
+    api_base: "http://localhost:11434"
+    temperature: 0.0
+    drop_params: true
+    extra_body:
+      think: false
+      options:
+        num_predict: 220
+
+environment:
+  environment_class: docker

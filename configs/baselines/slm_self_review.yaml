@@ -1,6 +1,7 @@
 experiment:
   name: "slm_self_review"
   description: "Qwen3-4B reviews its own plan"
+  prompt_profile: "guided"
 
 executor:
   model: qwen3-4b

@@ -30,6 +30,7 @@ class ModelsConfig:
 class ExperimentMeta:
     name: str
     description: str
+    prompt_profile: str = "standard"
 
 
 @dataclass(slots=True)
@@ -103,6 +104,7 @@ def load_experiment_config(path: str | Path) -> ExperimentConfig:
         experiment=ExperimentMeta(
             name=data["experiment"]["name"],
             description=data["experiment"]["description"],
+            prompt_profile=data["experiment"].get("prompt_profile", "standard"),
         ),
         executor=ExecutorConfig(model=data["executor"]["model"]),
         reviewer=ReviewerConfig(

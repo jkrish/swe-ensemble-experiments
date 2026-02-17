@@ -21,6 +21,18 @@ Use bash commands to navigate the repo, edit files, and test your changes.
 Your response must contain exactly ONE bash code block with ONE command
 (or commands connected with && or ||)."""
 
+SYSTEM_PROMPT_PLAN_ONLY = """You are a senior software engineer planning a fix.
+
+Return ONLY a plan in XML tags:
+<plan>
+1. Files/functions to change
+2. Root cause
+3. Logic change
+4. Risks/edge cases
+</plan>
+
+Do not include commands, code blocks, or any other text outside <plan> tags."""
+
 REVIEWER_PROMPT = """You are a senior code reviewer evaluating a plan from a junior developer.
 
 ISSUE:

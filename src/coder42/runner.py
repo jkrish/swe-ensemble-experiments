@@ -8,10 +8,14 @@ import asyncio
 import json
 import re
 import subprocess
+import yaml
 
 from datasets import load_dataset
+from litellm import completion
 
 from coder42.config import ExperimentConfig, ModelsConfig
+from coder42.prompts import SYSTEM_PROMPT_PLAN_ONLY
+from coder42.reviewer import ReviewerModel
 from coder42.tracker import TaskMetrics, TaskTracker
 
 
@@ -23,7 +27,9 @@ def _safe_get_task_fields(task: dict) -> tuple[str, str, str, str]:
     return instance_id, problem_statement, repo, difficulty
 
 
-async def _run_single_task_stub(task: dict, exp: ExperimentConfig, models: ModelsConfig, tracker: TaskTracker) -> TaskMetrics:
+async def _run_single_task_stub(
+    task: dict, exp: ExperimentConfig, models: ModelsConfig, tracker: TaskTracker
+) -> tuple[TaskMetrics, str]:
     """Stub execution path until full mini-swe-agent environment is wired.
 
     This function still produces consistent metrics/prediction scaffolding.
@@ -47,7 +53,245 @@ async def _run_single_task_stub(task: dict, exp: ExperimentConfig, models: Model
         tracker.log_review("approve", 0.78, in_tokens=420, out_tokens=70, cost_usd=0.0)
 
     tracker.log_outer_loop(passed=True)
-    return tracker.finish_task(resolved=True)
+    return tracker.finish_task(resolved=True), ""
+
+
+def _extract_plan(text: str) -> str | None:
+    match = re.search(r"<plan>(.*?)</plan>", text, flags=re.DOTALL | re.IGNORECASE)
+    if not match:
+        return None
+    return match.group(1).strip() or None
+
+
+def _executor_plan_prompt(problem_statement: str, previous_feedback: str | None = None) -> list[dict]:
+    user = (
+        "Issue to solve:\n"
+        f"{problem_statement}\n\n"
+        "Output ONLY a plan in <plan>...</plan> tags. Do not include commands."
+    )
+    if previous_feedback:
+        user += f"\n\nReviewer feedback from previous round:\n{previous_feedback}\nRevise the plan."
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT_PLAN_ONLY},
+        {"role": "user", "content": user},
+    ]
+
+
+def _invoke_executor_plan(model_name: str, api_base: str | None, problem_statement: str, previous_feedback: str | None) -> tuple[str, int, int]:
+    kwargs = {
+        "model": model_name,
+        "messages": _executor_plan_prompt(problem_statement, previous_feedback),
+        "max_tokens": 1200,
+        "extra_body": {"think": False},
+    }
+    if api_base:
+        kwargs["api_base"] = api_base
+    resp = completion(**kwargs)
+    text = resp["choices"][0]["message"]["content"] or ""
+    usage = resp.get("usage", {})
+    return text, int(usage.get("prompt_tokens", 0) or 0), int(usage.get("completion_tokens", 0) or 0)
+
+
+async def _run_single_task_guided_probe(
+    task: dict,
+    exp: ExperimentConfig,
+    models: ModelsConfig,
+    tracker: TaskTracker,
+    output_dir: Path,
+) -> tuple[TaskMetrics, str]:
+    instance_id, problem_statement, repo, difficulty = _safe_get_task_fields(task)
+    reviewer_model_name = exp.reviewer.model if exp.reviewer.enabled else None
+    executor_spec = models.models[exp.executor.model]
+    reviewer_spec = models.models[exp.reviewer.model] if exp.reviewer.enabled and exp.reviewer.model else None
+
+    tracker.start_task(
+        instance_id=instance_id,
+        experiment_config=exp.experiment.name,
+        executor_model=executor_spec.model_name,
+        reviewer_model=reviewer_model_name,
+        difficulty=difficulty,
+        repo=repo,
+    )
+
+    reviewer = None
+    if reviewer_spec:
+        reviewer = ReviewerModel(
+            model_name=reviewer_spec.model_name,
+            api_config={
+                "provider": reviewer_spec.provider,
+                "api_base": reviewer_spec.api_base,
+                "max_tokens": reviewer_spec.max_tokens,
+            },
+            input_cost_per_1m=reviewer_spec.input_cost_per_1m,
+            output_cost_per_1m=reviewer_spec.output_cost_per_1m,
+        )
+
+    approval_conf = exp.loop.approval_confidence
+    max_inner = max(1, exp.loop.max_inner_loops or 1)
+    previous_feedback: str | None = None
+    approved = False
+    approved_plan = ""
+    round_logs: list[dict] = []
+
+    for i in range(1, max_inner + 1):
+        raw_plan_response, in_tok, out_tok = _invoke_executor_plan(
+            model_name=executor_spec.model_name,
+            api_base=executor_spec.api_base,
+            problem_statement=problem_statement,
+            previous_feedback=previous_feedback,
+        )
+        tracker.log_executor_tokens(in_tok, out_tok, cost_usd=0.0)
+        plan = _extract_plan(raw_plan_response) or raw_plan_response.strip()
+
+        verdict = "revise"
+        confidence = 0.0
+        feedback = "No reviewer configured."
+        key_hint = ""
+        raw_review = ""
+        r_in = 0
+        r_out = 0
+        r_cost = 0.0
+
+        if reviewer:
+            review = await reviewer.review(
+                problem_statement=problem_statement,
+                repo_name=repo,
+                plan=plan,
+                previous_feedback=previous_feedback,
+            )
+            verdict = review.verdict
+            confidence = review.confidence
+            feedback = review.feedback
+            key_hint = review.key_hint
+            raw_review = review.raw_response
+            r_in = review.input_tokens
+            r_out = review.output_tokens
+            r_cost = review.cost_usd
+            tracker.log_review(verdict, confidence, r_in, r_out, r_cost)
+
+        tracker.log_plan_and_feedback(plan, feedback)
+        round_logs.append(
+            {
+                "instance_id": instance_id,
+                "round": i,
+                "executor_raw": raw_plan_response,
+                "plan": plan,
+                "reviewer_verdict": verdict,
+                "reviewer_confidence": confidence,
+                "reviewer_feedback": feedback,
+                "reviewer_key_hint": key_hint,
+                "reviewer_raw": raw_review,
+                "executor_prompt_tokens": in_tok,
+                "executor_completion_tokens": out_tok,
+                "reviewer_input_tokens": r_in,
+                "reviewer_output_tokens": r_out,
+            }
+        )
+
+        if verdict == "approve" or confidence >= approval_conf:
+            approved = True
+            approved_plan = plan
+            break
+        previous_feedback = feedback
+
+    patch = ""
+    if approved and approved_plan:
+        patch = _execute_with_approved_plan(
+            instance_id=instance_id,
+            approved_plan=approved_plan,
+            executor_model_name=executor_spec.model_name,
+            executor_api_base=executor_spec.api_base,
+            output_dir=output_dir,
+        )
+
+    resolved = bool(patch.strip())
+    tracker.log_outer_loop(passed=resolved)
+    metrics = tracker.finish_task(resolved=resolved)
+
+    log_path = output_dir / "plan_review_logs.jsonl"
+    with log_path.open("a", encoding="utf-8") as f:
+        for row in round_logs:
+            f.write(json.dumps(row, ensure_ascii=True) + "\n")
+
+    return metrics, patch
+
+
+def _execute_with_approved_plan(
+    *,
+    instance_id: str,
+    approved_plan: str,
+    executor_model_name: str,
+    executor_api_base: str | None,
+    output_dir: Path,
+) -> str:
+    exec_dir = output_dir / "execution_runs" / instance_id
+    exec_dir.mkdir(parents=True, exist_ok=True)
+
+    instance_template = (
+        "<pr_description>\n"
+        "Consider the following PR description:\n"
+        "{{task}}\n"
+        "</pr_description>\n\n"
+        "<approved_plan>\n"
+        f"{approved_plan}\n"
+        "</approved_plan>\n\n"
+        "<instructions>\n"
+        "You must follow the approved plan above while using shell commands to implement and verify the fix.\n"
+        "When done, submit exactly as required by the benchmark instructions.\n"
+        "</instructions>"
+    )
+    override_cfg = {
+        "model": {
+            "model_name": executor_model_name,
+            "model_class": "litellm_textbased",
+            "cost_tracking": "ignore_errors",
+            "model_kwargs": {
+                "temperature": 0.0,
+                "drop_params": True,
+            },
+        },
+        "agent": {
+            "instance_template": instance_template,
+            "step_limit": 30,
+            "cost_limit": 0.0,
+        },
+        "environment": {"environment_class": "docker"},
+    }
+    if executor_api_base:
+        override_cfg["model"]["model_kwargs"]["api_base"] = executor_api_base
+
+    override_path = exec_dir / "approved_plan_override.yaml"
+    override_path.write_text(yaml.safe_dump(override_cfg, sort_keys=False), encoding="utf-8")
+
+    cmd = [
+        "mini-extra",
+        "swebench",
+        "--subset",
+        "verified",
+        "--split",
+        "test",
+        "--workers",
+        "1",
+        "--output",
+        str(exec_dir),
+        "--filter",
+        _task_filter_regex([instance_id]),
+        "--config",
+        "swebench_backticks.yaml",
+        "--config",
+        str(override_path),
+    ]
+    try:
+        subprocess.run(cmd, check=True, timeout=600)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        return ""
+
+    preds_path = exec_dir / "preds.json"
+    if not preds_path.exists():
+        return ""
+    preds = json.loads(preds_path.read_text(encoding="utf-8"))
+    row = preds.get(instance_id, {})
+    return row.get("model_patch", "") or ""
 
 
 async def run_experiment(
@@ -70,12 +314,15 @@ async def run_experiment(
     predictions: list[dict] = []
 
     for task in tasks:
-        metrics = await _run_single_task_stub(task, experiment_config, models_config, tracker)
+        if experiment_config.experiment.prompt_profile == "guided" and experiment_config.reviewer.enabled:
+            metrics, patch = await _run_single_task_guided_probe(task, experiment_config, models_config, tracker, output_dir)
+        else:
+            metrics, patch = await _run_single_task_stub(task, experiment_config, models_config, tracker)
         results.append(metrics)
         predictions.append(
             {
                 "instance_id": metrics.instance_id,
-                "model_patch": "",
+                "model_patch": patch,
             }
         )
 
