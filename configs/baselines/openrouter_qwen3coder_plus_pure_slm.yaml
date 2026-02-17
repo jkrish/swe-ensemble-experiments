@@ -1,0 +1,29 @@
+experiment:
+  name: "openrouter_qwen3coder_plus_pure_slm"
+  description: "OpenRouter Qwen3-Coder-Plus with standard mini-swe-agent prompt and no reviewer"
+  prompt_profile: "standard"
+
+executor:
+  model: qwen3-coder-plus-openrouter
+
+reviewer:
+  enabled: false
+
+escalation:
+  enabled: false
+
+loop:
+  max_inner_loops: 0
+  max_outer_loops: 1
+
+swebench:
+  dataset: "SWE-bench/SWE-bench_Verified"
+  split: "test"
+  environment: docker
+
+runtime:
+  step_limit: 30
+  task_timeout_seconds: 900
+  model_timeout_seconds: 120
+  model_max_retries: 4
+  retry_backoff_seconds: 2

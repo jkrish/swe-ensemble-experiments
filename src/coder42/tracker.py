@@ -35,6 +35,8 @@ class TaskMetrics:
     test_results: list[bool] = field(default_factory=list)
     difficulty: str = "unknown"
     repo: str = "unknown"
+    failure_class: str | None = None
+    skipped: bool = False
 
 
 class TaskTracker:
@@ -99,6 +101,11 @@ class TaskTracker:
         self._current.escalated = True
         self._current.escalation_model = escalation_model
         self._current.escalation_cost_usd += cost_usd
+
+    def log_failure_class(self, failure_class: str | None) -> None:
+        if not self._current:
+            return
+        self._current.failure_class = failure_class
 
     def finish_task(self, resolved: bool) -> TaskMetrics:
         if not self._current:

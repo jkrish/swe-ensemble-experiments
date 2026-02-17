@@ -6,8 +6,10 @@ from dataclasses import asdict
 from pathlib import Path
 import asyncio
 import json
+import os
 import re
 import subprocess
+import time
 import yaml
 
 from datasets import load_dataset
@@ -27,6 +29,192 @@ def _safe_get_task_fields(task: dict) -> tuple[str, str, str, str]:
     return instance_id, problem_statement, repo, difficulty
 
 
+def _write_task_runtime_event(exec_dir: Path, event: dict) -> None:
+    log_path = exec_dir / "task_runtime.log"
+    payload = dict(event)
+    payload["ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(payload, ensure_ascii=True) + "\n")
+
+
+def _sanitize_diff_path(raw: str, is_new: bool) -> str:
+    path = raw.strip()
+    if "\t" in path:
+        path = path.split("\t", 1)[0].strip()
+    if path.startswith("/testbed/"):
+        path = path[len("/testbed/") :]
+    if path.startswith("a/") or path.startswith("b/"):
+        return path
+    prefix = "b/" if is_new else "a/"
+    return f"{prefix}{path}"
+
+
+def _rewrite_hunk_header(header: str, old_count: int, new_count: int) -> str:
+    m = re.match(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$", header)
+    if not m:
+        return header
+    old_start, new_start, trailing = m.group(1), m.group(2), m.group(3)
+    return f"@@ -{old_start},{old_count} +{new_start},{new_count} @@{trailing}"
+
+
+def _normalize_patch_text(patch: str) -> str:
+    if not patch.strip():
+        return patch
+
+    lines = patch.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    i = 0
+    current_old = ""
+    current_new = ""
+
+    while i < len(lines):
+        line = lines[i]
+
+        if line.startswith("diff --git "):
+            out.append(line)
+            i += 1
+            continue
+
+        if line.startswith("--- "):
+            old_raw = line[4:]
+            if i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+                new_raw = lines[i + 1][4:]
+                current_old = _sanitize_diff_path(old_raw, is_new=False)
+                current_new = _sanitize_diff_path(new_raw, is_new=True)
+                if not out or not out[-1].startswith("diff --git "):
+                    out.append(f"diff --git {current_old} {current_new}")
+                out.append(f"--- {current_old}")
+                out.append(f"+++ {current_new}")
+                i += 2
+                continue
+            out.append(f"--- {_sanitize_diff_path(old_raw, is_new=False)}")
+            i += 1
+            continue
+
+        if line.startswith("+++ "):
+            current_new = _sanitize_diff_path(line[4:], is_new=True)
+            out.append(f"+++ {current_new}")
+            i += 1
+            continue
+
+        if line.startswith("@@ "):
+            hunk_header = line
+            hunk_body: list[str] = []
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if nxt.startswith("@@ ") or nxt.startswith("diff --git ") or nxt.startswith("--- "):
+                    break
+                # Repair model outputs that forget the leading unified-diff prefix.
+                if nxt and nxt[0] not in (" ", "+", "-", "\\"):
+                    nxt = " " + nxt
+                hunk_body.append(nxt)
+                i += 1
+
+            old_count = sum(1 for b in hunk_body if b.startswith(" ") or b.startswith("-"))
+            new_count = sum(1 for b in hunk_body if b.startswith(" ") or b.startswith("+"))
+            out.append(_rewrite_hunk_header(hunk_header, old_count, new_count))
+            out.extend(hunk_body)
+            continue
+
+        out.append(line)
+        i += 1
+
+    normalized = "\n".join(out).rstrip("\n") + "\n"
+    return normalized
+
+
+def _classify_subprocess_failure(
+    *,
+    timed_out: bool,
+    returncode: int | None,
+    stdout: str,
+    stderr: str,
+    exit_status: str | None,
+    has_preds: bool,
+) -> str | None:
+    if exit_status == "LimitsExceeded":
+        return "limits_exceeded"
+    if timed_out:
+        return "timeout"
+    if returncode == 0 and has_preds:
+        return None
+    text = f"{stdout}\n{stderr}".lower()
+    if "failed to authenticate request" in text or "unauthorized" in text or "api key" in text:
+        return "auth_error"
+    if "openrouterexception" in text:
+        return "provider_error"
+    if returncode not in (None, 0):
+        return "subprocess_error"
+    if not has_preds:
+        return "missing_preds"
+    return None
+
+
+def _read_exit_status(exec_dir: Path) -> str | None:
+    for path in sorted(exec_dir.glob("exit_statuses_*.yaml")):
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            statuses = data.get("instances_by_exit_status", {})
+            if statuses:
+                return next(iter(statuses.keys()))
+        except Exception:
+            continue
+    return None
+
+
+def _run_miniswebench_task(
+    *,
+    cmd: list[str],
+    exec_dir: Path,
+    timeout_seconds: int,
+) -> tuple[bool, str | None]:
+    started = time.perf_counter()
+    timed_out = False
+    returncode: int | None = None
+    stdout = ""
+    stderr = ""
+    try:
+        result = subprocess.run(cmd, check=False, timeout=timeout_seconds, capture_output=True, text=True)
+        returncode = result.returncode
+        stdout = result.stdout or ""
+        stderr = result.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+
+    elapsed = time.perf_counter() - started
+    exit_status = _read_exit_status(exec_dir)
+    has_preds = (exec_dir / "preds.json").exists()
+    failure_class = _classify_subprocess_failure(
+        timed_out=timed_out,
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+        exit_status=exit_status,
+        has_preds=has_preds,
+    )
+    _write_task_runtime_event(
+        exec_dir,
+        {
+            "event": "executor_run",
+            "cmd": cmd,
+            "elapsed_seconds": round(elapsed, 3),
+            "timeout_seconds": timeout_seconds,
+            "timed_out": timed_out,
+            "returncode": returncode,
+            "exit_status": exit_status,
+            "has_preds": has_preds,
+            "failure_class": failure_class,
+            "stderr_tail": stderr[-1000:],
+            "stdout_tail": stdout[-1000:],
+        },
+    )
+    ok = not timed_out and returncode == 0 and has_preds
+    return ok, failure_class
+
+
 async def _run_single_task_stub(
     task: dict, exp: ExperimentConfig, models: ModelsConfig, tracker: TaskTracker, output_dir: Path
 ) -> tuple[TaskMetrics, str]:
@@ -44,14 +232,17 @@ async def _run_single_task_stub(
         repo=repo,
     )
 
-    patch = _execute_standard_prompt(
+    patch, failure_class = _execute_standard_prompt(
         instance_id=instance_id,
         executor_model_name=executor_spec.model_name,
         executor_api_base=executor_spec.api_base,
         output_dir=output_dir,
+        step_limit=exp.runtime.step_limit,
+        task_timeout_seconds=exp.runtime.task_timeout_seconds,
     )
     resolved = bool(patch.strip())
     tracker.log_outer_loop(passed=resolved)
+    tracker.log_failure_class(failure_class)
     return tracker.finish_task(resolved=resolved), patch
 
 
@@ -76,19 +267,39 @@ def _executor_plan_prompt(problem_statement: str, previous_feedback: str | None 
     ]
 
 
-def _invoke_executor_plan(model_name: str, api_base: str | None, problem_statement: str, previous_feedback: str | None) -> tuple[str, int, int]:
+def _invoke_executor_plan(
+    model_name: str,
+    api_base: str | None,
+    problem_statement: str,
+    previous_feedback: str | None,
+    model_timeout_seconds: int,
+    model_max_retries: int,
+    retry_backoff_seconds: int,
+) -> tuple[str, int, int]:
     kwargs = {
         "model": model_name,
         "messages": _executor_plan_prompt(problem_statement, previous_feedback),
         "max_tokens": 1200,
         "extra_body": {"think": False},
+        "timeout": model_timeout_seconds,
     }
     if api_base:
         kwargs["api_base"] = api_base
-    resp = completion(**kwargs)
-    text = resp["choices"][0]["message"]["content"] or ""
-    usage = resp.get("usage", {})
-    return text, int(usage.get("prompt_tokens", 0) or 0), int(usage.get("completion_tokens", 0) or 0)
+
+    last_error: Exception | None = None
+    for attempt in range(model_max_retries + 1):
+        try:
+            resp = completion(**kwargs)
+            text = resp["choices"][0]["message"]["content"] or ""
+            usage = resp.get("usage", {})
+            return text, int(usage.get("prompt_tokens", 0) or 0), int(usage.get("completion_tokens", 0) or 0)
+        except Exception as exc:  # pragma: no cover - external provider error path
+            last_error = exc
+            if attempt >= model_max_retries:
+                break
+            sleep_seconds = retry_backoff_seconds * (2**attempt)
+            time.sleep(sleep_seconds)
+    raise RuntimeError(f"Executor plan call failed after retries: {last_error}")
 
 
 async def _run_single_task_guided_probe(
@@ -132,14 +343,29 @@ async def _run_single_task_guided_probe(
     approved_plan = ""
     last_plan = ""
     round_logs: list[dict] = []
+    planning_failed = False
 
     for i in range(1, max_inner + 1):
-        raw_plan_response, in_tok, out_tok = _invoke_executor_plan(
-            model_name=executor_spec.model_name,
-            api_base=executor_spec.api_base,
-            problem_statement=problem_statement,
-            previous_feedback=previous_feedback,
-        )
+        try:
+            raw_plan_response, in_tok, out_tok = _invoke_executor_plan(
+                model_name=executor_spec.model_name,
+                api_base=executor_spec.api_base,
+                problem_statement=problem_statement,
+                previous_feedback=previous_feedback,
+                model_timeout_seconds=exp.runtime.model_timeout_seconds,
+                model_max_retries=exp.runtime.model_max_retries,
+                retry_backoff_seconds=exp.runtime.retry_backoff_seconds,
+            )
+        except Exception as exc:  # pragma: no cover - provider failure path
+            planning_failed = True
+            round_logs.append(
+                {
+                    "instance_id": instance_id,
+                    "round": i,
+                    "planner_error": str(exc),
+                }
+            )
+            break
         tracker.log_executor_tokens(in_tok, out_tok, cost_usd=0.0)
         plan = _extract_plan(raw_plan_response) or raw_plan_response.strip()
         last_plan = plan
@@ -202,19 +428,23 @@ async def _run_single_task_guided_probe(
         previous_feedback = feedback
 
     patch = ""
+    failure_class: str | None = "planner_error" if planning_failed else None
     if not approved and last_plan:
         approved_plan = last_plan
     if approved_plan:
-        patch = _execute_with_approved_plan(
+        patch, failure_class = _execute_with_approved_plan(
             instance_id=instance_id,
             approved_plan=approved_plan,
             executor_model_name=executor_spec.model_name,
             executor_api_base=executor_spec.api_base,
             output_dir=output_dir,
+            step_limit=exp.runtime.step_limit,
+            task_timeout_seconds=exp.runtime.task_timeout_seconds,
         )
 
     resolved = bool(patch.strip())
     tracker.log_outer_loop(passed=resolved)
+    tracker.log_failure_class(failure_class)
     metrics = tracker.finish_task(resolved=resolved)
 
     log_path = output_dir / "plan_review_logs.jsonl"
@@ -232,7 +462,9 @@ def _execute_with_approved_plan(
     executor_model_name: str,
     executor_api_base: str | None,
     output_dir: Path,
-) -> str:
+    step_limit: int,
+    task_timeout_seconds: int,
+) -> tuple[str, str | None]:
     exec_dir = output_dir / "execution_runs" / instance_id
     exec_dir.mkdir(parents=True, exist_ok=True)
 
@@ -265,7 +497,7 @@ def _execute_with_approved_plan(
                 "drop_params": True,
             },
         },
-        "agent": {"instance_template": instance_template, "step_limit": 30, "cost_limit": 0.0},
+        "agent": {"instance_template": instance_template, "step_limit": step_limit, "cost_limit": 0.0},
         "environment": {"environment_class": "docker"},
     }
     if executor_api_base:
@@ -292,17 +524,17 @@ def _execute_with_approved_plan(
         "--config",
         str(override_path),
     ]
-    try:
-        subprocess.run(cmd, check=True, timeout=600)
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-        return ""
+    ok, failure_class = _run_miniswebench_task(cmd=cmd, exec_dir=exec_dir, timeout_seconds=task_timeout_seconds)
+    if not ok:
+        return "", failure_class
 
     preds_path = exec_dir / "preds.json"
     if not preds_path.exists():
-        return ""
+        return "", "missing_preds"
     preds = json.loads(preds_path.read_text(encoding="utf-8"))
     row = preds.get(instance_id, {})
-    return row.get("model_patch", "") or ""
+    patch = _normalize_patch_text(row.get("model_patch", "") or "")
+    return patch, failure_class
 
 
 def _execute_standard_prompt(
@@ -311,7 +543,9 @@ def _execute_standard_prompt(
     executor_model_name: str,
     executor_api_base: str | None,
     output_dir: Path,
-) -> str:
+    step_limit: int,
+    task_timeout_seconds: int,
+) -> tuple[str, str | None]:
     exec_dir = output_dir / "execution_runs" / instance_id
     exec_dir.mkdir(parents=True, exist_ok=True)
 
@@ -338,7 +572,7 @@ def _execute_standard_prompt(
             "cost_tracking": "ignore_errors",
             "model_kwargs": {"temperature": 0.0, "drop_params": True},
         },
-        "agent": {"instance_template": instance_template, "step_limit": 30, "cost_limit": 0.0},
+        "agent": {"instance_template": instance_template, "step_limit": step_limit, "cost_limit": 0.0},
         "environment": {"environment_class": "docker"},
     }
     if executor_api_base:
@@ -365,17 +599,99 @@ def _execute_standard_prompt(
         "--config",
         str(override_path),
     ]
-    try:
-        subprocess.run(cmd, check=True, timeout=600)
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-        return ""
+    ok, failure_class = _run_miniswebench_task(cmd=cmd, exec_dir=exec_dir, timeout_seconds=task_timeout_seconds)
+    if not ok:
+        return "", failure_class
 
     preds_path = exec_dir / "preds.json"
     if not preds_path.exists():
-        return ""
+        return "", "missing_preds"
     preds = json.loads(preds_path.read_text(encoding="utf-8"))
     row = preds.get(instance_id, {})
-    return row.get("model_patch", "") or ""
+    patch = _normalize_patch_text(row.get("model_patch", "") or "")
+    return patch, failure_class
+
+
+def _load_existing_predictions(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    out: dict[str, str] = {}
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            instance_id = str(row.get("instance_id", ""))
+            if instance_id:
+                out[instance_id] = str(row.get("model_patch", "") or "")
+    return out
+
+
+def _load_existing_metrics(path: Path) -> dict[str, TaskMetrics]:
+    if not path.exists():
+        return {}
+    out: dict[str, TaskMetrics] = {}
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            try:
+                out[str(row["instance_id"])] = TaskMetrics(
+                    instance_id=str(row["instance_id"]),
+                    experiment_config=str(row.get("experiment_config", "")),
+                    executor_model=str(row.get("executor_model", "")),
+                    reviewer_model=row.get("reviewer_model"),
+                    inner_loops=int(row.get("inner_loops", 0)),
+                    outer_loops=int(row.get("outer_loops", 0)),
+                    escalated=bool(row.get("escalated", False)),
+                    escalation_model=row.get("escalation_model"),
+                    resolved=bool(row.get("resolved", False)),
+                    executor_input_tokens=int(row.get("executor_input_tokens", 0)),
+                    executor_output_tokens=int(row.get("executor_output_tokens", 0)),
+                    executor_cost_usd=float(row.get("executor_cost_usd", 0.0)),
+                    reviewer_input_tokens=int(row.get("reviewer_input_tokens", 0)),
+                    reviewer_output_tokens=int(row.get("reviewer_output_tokens", 0)),
+                    reviewer_cost_usd=float(row.get("reviewer_cost_usd", 0.0)),
+                    escalation_cost_usd=float(row.get("escalation_cost_usd", 0.0)),
+                    total_cost_usd=float(row.get("total_cost_usd", 0.0)),
+                    wall_time_seconds=float(row.get("wall_time_seconds", 0.0)),
+                    reviewer_verdicts=list(row.get("reviewer_verdicts", [])),
+                    reviewer_confidences=list(row.get("reviewer_confidences", [])),
+                    plan_texts=list(row.get("plan_texts", [])),
+                    reviewer_feedbacks=list(row.get("reviewer_feedbacks", [])),
+                    test_results=list(row.get("test_results", [])),
+                    difficulty=str(row.get("difficulty", "unknown")),
+                    repo=str(row.get("repo", "unknown")),
+                    failure_class=row.get("failure_class"),
+                    skipped=bool(row.get("skipped", False)),
+                )
+            except Exception:
+                continue
+    return out
+
+
+def _require_provider_keys(exp: ExperimentConfig, models: ModelsConfig) -> None:
+    required: list[tuple[str, str]] = []
+    executor_spec = models.models[exp.executor.model]
+    if executor_spec.provider == "openrouter":
+        required.append(("OPENROUTER_API_KEY", executor_spec.model_name))
+    if executor_spec.provider == "anthropic":
+        required.append(("ANTHROPIC_API_KEY", executor_spec.model_name))
+
+    if exp.reviewer.enabled and exp.reviewer.model:
+        reviewer_spec = models.models[exp.reviewer.model]
+        if reviewer_spec.provider == "openrouter":
+            required.append(("OPENROUTER_API_KEY", reviewer_spec.model_name))
+        if reviewer_spec.provider == "anthropic":
+            required.append(("ANTHROPIC_API_KEY", reviewer_spec.model_name))
+
+    missing = [(env_key, model_name) for env_key, model_name in required if not os.getenv(env_key)]
+    if missing:
+        details = ", ".join(f"{env_key} (for {model_name})" for env_key, model_name in missing)
+        raise RuntimeError(f"Missing required API key environment variables: {details}")
 
 
 async def run_experiment(
@@ -383,36 +699,69 @@ async def run_experiment(
     experiment_config: ExperimentConfig,
     models_config: ModelsConfig,
     output_dir: Path,
+    resume: bool = True,
 ) -> list[TaskMetrics]:
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = output_dir / "metrics.jsonl"
     predictions_path = output_dir / "predictions.jsonl"
 
+    _require_provider_keys(experiment_config, models_config)
+
     tracker = TaskTracker(output_jsonl=metrics_path)
+    existing_metrics = _load_existing_metrics(metrics_path) if resume else {}
+    existing_predictions = _load_existing_predictions(predictions_path) if resume else {}
 
     ds = load_dataset(experiment_config.swebench.dataset, split=experiment_config.swebench.split)
     id_set = set(task_ids)
     tasks = [row for row in ds if row.get("instance_id") in id_set]
 
     results: list[TaskMetrics] = []
-    predictions: list[dict] = []
+    predictions: dict[str, str] = dict(existing_predictions)
 
     for task in tasks:
-        if experiment_config.experiment.prompt_profile == "guided":
-            metrics, patch = await _run_single_task_guided_probe(task, experiment_config, models_config, tracker, output_dir)
-        else:
-            metrics, patch = await _run_single_task_stub(task, experiment_config, models_config, tracker, output_dir)
+        instance_id, _problem_statement, _repo, _difficulty = _safe_get_task_fields(task)
+        if resume and instance_id in existing_metrics:
+            metrics = existing_metrics[instance_id]
+            metrics.skipped = True
+            patch = predictions.get(instance_id, "")
+            results.append(metrics)
+            predictions[instance_id] = patch
+            continue
+
+        try:
+            if experiment_config.experiment.prompt_profile == "guided":
+                metrics, patch = await _run_single_task_guided_probe(task, experiment_config, models_config, tracker, output_dir)
+            else:
+                metrics, patch = await _run_single_task_stub(task, experiment_config, models_config, tracker, output_dir)
+        except Exception as exc:  # pragma: no cover - safeguard path
+            instance_id, _problem_statement, repo, difficulty = _safe_get_task_fields(task)
+            reviewer_model_name = experiment_config.reviewer.model if experiment_config.reviewer.enabled else None
+            executor_spec = models_config.models[experiment_config.executor.model]
+            tracker.start_task(
+                instance_id=instance_id,
+                experiment_config=experiment_config.experiment.name,
+                executor_model=executor_spec.model_name,
+                reviewer_model=reviewer_model_name,
+                difficulty=difficulty,
+                repo=repo,
+            )
+            tracker.log_failure_class("runner_error")
+            tracker.log_outer_loop(passed=False)
+            metrics = tracker.finish_task(resolved=False)
+            patch = ""
+            exec_dir = output_dir / "execution_runs" / instance_id
+            exec_dir.mkdir(parents=True, exist_ok=True)
+            _write_task_runtime_event(
+                exec_dir,
+                {"event": "runner_exception", "error": str(exc), "failure_class": "runner_error"},
+            )
         results.append(metrics)
-        predictions.append(
-            {
-                "instance_id": metrics.instance_id,
-                "model_patch": patch,
-            }
-        )
+        predictions[metrics.instance_id] = patch
 
     with predictions_path.open("w", encoding="utf-8") as f:
-        for row in predictions:
-            f.write(json.dumps(row, ensure_ascii=True) + "\n")
+        for task in tasks:
+            instance_id, _problem_statement, _repo, _difficulty = _safe_get_task_fields(task)
+            f.write(json.dumps({"instance_id": instance_id, "model_patch": predictions.get(instance_id, "")}, ensure_ascii=True) + "\n")
 
     with (output_dir / "metrics_snapshot.json").open("w", encoding="utf-8") as f:
         json.dump([asdict(m) for m in results], f, indent=2)
@@ -425,8 +774,9 @@ def run_experiment_sync(
     experiment_config: ExperimentConfig,
     models_config: ModelsConfig,
     output_dir: Path,
+    resume: bool = True,
 ) -> list[TaskMetrics]:
-    return asyncio.run(run_experiment(task_ids, experiment_config, models_config, output_dir))
+    return asyncio.run(run_experiment(task_ids, experiment_config, models_config, output_dir, resume=resume))
 
 
 def _task_filter_regex(task_ids: list[str]) -> str:

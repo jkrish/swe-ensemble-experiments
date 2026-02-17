@@ -21,6 +21,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--models", default="configs/models.yaml", help="Path to models YAML")
     parser.add_argument("--output", default="results/run", help="Output directory")
     parser.add_argument("--single-experiment", default=None, help="Optional path to a specific experiment config")
+    parser.add_argument("--no-resume", action="store_true", help="Disable resume/skip and rerun all tasks")
     return parser.parse_args()
 
 
@@ -52,7 +53,7 @@ def main() -> None:
 
         run_dir = output_root / exp_cfg.experiment.name
         console.print(f"[bold]Running {exp_cfg.experiment.name}[/bold] -> {run_dir}")
-        metrics = run_experiment_sync(task_ids, exp_cfg, models_cfg, run_dir)
+        metrics = run_experiment_sync(task_ids, exp_cfg, models_cfg, run_dir, resume=not args.no_resume)
         all_metrics.extend(metrics)
 
     summary_df = generate_summary_csv(all_metrics, output_root / "summary.csv")

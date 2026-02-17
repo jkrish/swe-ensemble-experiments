@@ -66,6 +66,15 @@ class SwebenchConfig:
 
 
 @dataclass(slots=True)
+class RuntimeConfig:
+    step_limit: int = 30
+    task_timeout_seconds: int = 900
+    model_timeout_seconds: int = 120
+    model_max_retries: int = 4
+    retry_backoff_seconds: int = 2
+
+
+@dataclass(slots=True)
 class ExperimentConfig:
     experiment: ExperimentMeta
     executor: ExecutorConfig
@@ -73,6 +82,7 @@ class ExperimentConfig:
     escalation: EscalationConfig
     loop: LoopConfig
     swebench: SwebenchConfig
+    runtime: RuntimeConfig
 
 
 def _read_yaml(path: str | Path) -> dict:
@@ -125,6 +135,13 @@ def load_experiment_config(path: str | Path) -> ExperimentConfig:
             dataset=data.get("swebench", {}).get("dataset", "SWE-bench/SWE-bench_Verified"),
             split=data.get("swebench", {}).get("split", "test"),
             environment=data.get("swebench", {}).get("environment", "docker"),
+        ),
+        runtime=RuntimeConfig(
+            step_limit=int(data.get("runtime", {}).get("step_limit", 30)),
+            task_timeout_seconds=int(data.get("runtime", {}).get("task_timeout_seconds", 900)),
+            model_timeout_seconds=int(data.get("runtime", {}).get("model_timeout_seconds", 120)),
+            model_max_retries=int(data.get("runtime", {}).get("model_max_retries", 4)),
+            retry_backoff_seconds=int(data.get("runtime", {}).get("retry_backoff_seconds", 2)),
         ),
     )
 
