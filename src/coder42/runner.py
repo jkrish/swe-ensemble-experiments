@@ -28,12 +28,9 @@ def _safe_get_task_fields(task: dict) -> tuple[str, str, str, str]:
 
 
 async def _run_single_task_stub(
-    task: dict, exp: ExperimentConfig, models: ModelsConfig, tracker: TaskTracker
+    task: dict, exp: ExperimentConfig, models: ModelsConfig, tracker: TaskTracker, output_dir: Path
 ) -> tuple[TaskMetrics, str]:
-    """Stub execution path until full mini-swe-agent environment is wired.
-
-    This function still produces consistent metrics/prediction scaffolding.
-    """
+    """Standard-prompt execution path through the same wrapper/executor handoff."""
     instance_id, _problem_statement, repo, difficulty = _safe_get_task_fields(task)
     reviewer_model_name = exp.reviewer.model if exp.reviewer.enabled else None
     executor_spec = models.models[exp.executor.model]
@@ -47,13 +44,15 @@ async def _run_single_task_stub(
         repo=repo,
     )
 
-    # Simulated loop accounting for now; real execution should be bound to mini-swe-agent trajectories.
-    if exp.reviewer.enabled:
-        tracker.log_review("revise", 0.45, in_tokens=450, out_tokens=80, cost_usd=0.0)
-        tracker.log_review("approve", 0.78, in_tokens=420, out_tokens=70, cost_usd=0.0)
-
-    tracker.log_outer_loop(passed=True)
-    return tracker.finish_task(resolved=True), ""
+    patch = _execute_standard_prompt(
+        instance_id=instance_id,
+        executor_model_name=executor_spec.model_name,
+        executor_api_base=executor_spec.api_base,
+        output_dir=output_dir,
+    )
+    resolved = bool(patch.strip())
+    tracker.log_outer_loop(passed=resolved)
+    return tracker.finish_task(resolved=resolved), patch
 
 
 def _extract_plan(text: str) -> str | None:
@@ -131,6 +130,7 @@ async def _run_single_task_guided_probe(
     previous_feedback: str | None = None
     approved = False
     approved_plan = ""
+    last_plan = ""
     round_logs: list[dict] = []
 
     for i in range(1, max_inner + 1):
@@ -142,6 +142,7 @@ async def _run_single_task_guided_probe(
         )
         tracker.log_executor_tokens(in_tok, out_tok, cost_usd=0.0)
         plan = _extract_plan(raw_plan_response) or raw_plan_response.strip()
+        last_plan = plan
 
         verdict = "revise"
         confidence = 0.0
@@ -168,6 +169,10 @@ async def _run_single_task_guided_probe(
             r_out = review.output_tokens
             r_cost = review.cost_usd
             tracker.log_review(verdict, confidence, r_in, r_out, r_cost)
+        else:
+            verdict = "approve"
+            confidence = 1.0
+            feedback = "No reviewer configured; executing approved plan directly."
 
         tracker.log_plan_and_feedback(plan, feedback)
         round_logs.append(
@@ -188,14 +193,18 @@ async def _run_single_task_guided_probe(
             }
         )
 
-        if verdict == "approve" or confidence >= approval_conf:
+        # In guided-review mode, only explicit approval ends review early.
+        # Otherwise iterate up to max_inner rounds and execute the latest plan.
+        if verdict == "approve":
             approved = True
             approved_plan = plan
             break
         previous_feedback = feedback
 
     patch = ""
-    if approved and approved_plan:
+    if not approved and last_plan:
+        approved_plan = last_plan
+    if approved_plan:
         patch = _execute_with_approved_plan(
             instance_id=instance_id,
             approved_plan=approved_plan,
@@ -237,7 +246,13 @@ def _execute_with_approved_plan(
         "</approved_plan>\n\n"
         "<instructions>\n"
         "You must follow the approved plan above while using shell commands to implement and verify the fix.\n"
-        "When done, submit exactly as required by the benchmark instructions.\n"
+        "Hard requirements:\n"
+        "1) Every response must include exactly one command block.\n"
+        "2) Do NOT run status-only commands like echo \"done\".\n"
+        "3) After edits, run: git diff > patch.txt\n"
+        "4) Final submission command MUST be exactly:\n"
+        "   echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt\n"
+        "5) Once you run the final submission command, stop.\n"
         "</instructions>"
     )
     override_cfg = {
@@ -250,17 +265,86 @@ def _execute_with_approved_plan(
                 "drop_params": True,
             },
         },
-        "agent": {
-            "instance_template": instance_template,
-            "step_limit": 30,
-            "cost_limit": 0.0,
-        },
+        "agent": {"instance_template": instance_template, "step_limit": 30, "cost_limit": 0.0},
         "environment": {"environment_class": "docker"},
     }
     if executor_api_base:
         override_cfg["model"]["model_kwargs"]["api_base"] = executor_api_base
 
     override_path = exec_dir / "approved_plan_override.yaml"
+    override_path.write_text(yaml.safe_dump(override_cfg, sort_keys=False), encoding="utf-8")
+
+    cmd = [
+        "mini-extra",
+        "swebench",
+        "--subset",
+        "verified",
+        "--split",
+        "test",
+        "--workers",
+        "1",
+        "--output",
+        str(exec_dir),
+        "--filter",
+        _task_filter_regex([instance_id]),
+        "--config",
+        "swebench_backticks.yaml",
+        "--config",
+        str(override_path),
+    ]
+    try:
+        subprocess.run(cmd, check=True, timeout=600)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        return ""
+
+    preds_path = exec_dir / "preds.json"
+    if not preds_path.exists():
+        return ""
+    preds = json.loads(preds_path.read_text(encoding="utf-8"))
+    row = preds.get(instance_id, {})
+    return row.get("model_patch", "") or ""
+
+
+def _execute_standard_prompt(
+    *,
+    instance_id: str,
+    executor_model_name: str,
+    executor_api_base: str | None,
+    output_dir: Path,
+) -> str:
+    exec_dir = output_dir / "execution_runs" / instance_id
+    exec_dir.mkdir(parents=True, exist_ok=True)
+
+    instance_template = (
+        "<pr_description>\n"
+        "Consider the following PR description:\n"
+        "{{task}}\n"
+        "</pr_description>\n\n"
+        "<instructions>\n"
+        "Use shell commands to investigate, implement, and verify the fix.\n"
+        "Hard requirements:\n"
+        "1) Every response must include exactly one command block.\n"
+        "2) Do NOT run status-only commands like echo \"done\".\n"
+        "3) After edits, run: git diff > patch.txt\n"
+        "4) Final submission command MUST be exactly:\n"
+        "   echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt\n"
+        "5) Once you run the final submission command, stop.\n"
+        "</instructions>"
+    )
+    override_cfg = {
+        "model": {
+            "model_name": executor_model_name,
+            "model_class": "litellm_textbased",
+            "cost_tracking": "ignore_errors",
+            "model_kwargs": {"temperature": 0.0, "drop_params": True},
+        },
+        "agent": {"instance_template": instance_template, "step_limit": 30, "cost_limit": 0.0},
+        "environment": {"environment_class": "docker"},
+    }
+    if executor_api_base:
+        override_cfg["model"]["model_kwargs"]["api_base"] = executor_api_base
+
+    override_path = exec_dir / "standard_prompt_override.yaml"
     override_path.write_text(yaml.safe_dump(override_cfg, sort_keys=False), encoding="utf-8")
 
     cmd = [
@@ -314,10 +398,10 @@ async def run_experiment(
     predictions: list[dict] = []
 
     for task in tasks:
-        if experiment_config.experiment.prompt_profile == "guided" and experiment_config.reviewer.enabled:
+        if experiment_config.experiment.prompt_profile == "guided":
             metrics, patch = await _run_single_task_guided_probe(task, experiment_config, models_config, tracker, output_dir)
         else:
-            metrics, patch = await _run_single_task_stub(task, experiment_config, models_config, tracker)
+            metrics, patch = await _run_single_task_stub(task, experiment_config, models_config, tracker, output_dir)
         results.append(metrics)
         predictions.append(
             {
