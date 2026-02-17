@@ -24,10 +24,18 @@ models:
     output_cost_per_1m: 0.0
     max_tokens: 32768
 
-  ministral-3-3b:
-    provider: ollama
-    model_name: "ollama/ministral-3:3b"
-    api_base: "http://localhost:11434"
+  qwen3-coder-plus-openrouter:
+    provider: openrouter
+    model_name: "openrouter/qwen/qwen3-coder-plus"
+    api_base: "https://openrouter.ai/api/v1"
+    input_cost_per_1m: 0.0
+    output_cost_per_1m: 0.0
+    max_tokens: 32768
+
+  haiku-openrouter:
+    provider: openrouter
+    model_name: "openrouter/anthropic/claude-haiku-4.5"
+    api_base: "https://openrouter.ai/api/v1"
     input_cost_per_1m: 0.0
     output_cost_per_1m: 0.0
     max_tokens: 8192

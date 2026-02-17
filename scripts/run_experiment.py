@@ -21,6 +21,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--models", default="configs/models.yaml", help="Path to models YAML")
     parser.add_argument("--output", default="results/run", help="Output directory")
     parser.add_argument("--single-experiment", default=None, help="Optional path to a specific experiment config")
+    parser.add_argument("--task-workers", type=int, default=None, help="Override task-level parallel workers")
     parser.add_argument("--no-resume", action="store_true", help="Disable resume/skip and rerun all tasks")
     return parser.parse_args()
 
@@ -50,6 +51,8 @@ def main() -> None:
         if not full_exp_path.exists():
             full_exp_path = Path("configs") / exp_path
         exp_cfg = load_experiment_config(full_exp_path)
+        if args.task_workers is not None:
+            exp_cfg.runtime.task_workers = max(1, int(args.task_workers))
 
         run_dir = output_root / exp_cfg.experiment.name
         console.print(f"[bold]Running {exp_cfg.experiment.name}[/bold] -> {run_dir}")

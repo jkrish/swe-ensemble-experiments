@@ -68,6 +68,7 @@ class SwebenchConfig:
 @dataclass(slots=True)
 class RuntimeConfig:
     step_limit: int = 30
+    task_workers: int = 1
     task_timeout_seconds: int = 900
     model_timeout_seconds: int = 120
     model_max_retries: int = 4
@@ -138,6 +139,7 @@ def load_experiment_config(path: str | Path) -> ExperimentConfig:
         ),
         runtime=RuntimeConfig(
             step_limit=int(data.get("runtime", {}).get("step_limit", 30)),
+            task_workers=max(1, int(data.get("runtime", {}).get("task_workers", 1))),
             task_timeout_seconds=int(data.get("runtime", {}).get("task_timeout_seconds", 900)),
             model_timeout_seconds=int(data.get("runtime", {}).get("model_timeout_seconds", 120)),
             model_max_retries=int(data.get("runtime", {}).get("model_max_retries", 4)),

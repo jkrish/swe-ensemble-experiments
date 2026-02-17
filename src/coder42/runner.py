@@ -175,7 +175,17 @@ def _run_miniswebench_task(
     stdout = ""
     stderr = ""
     try:
-        result = subprocess.run(cmd, check=False, timeout=timeout_seconds, capture_output=True, text=True)
+        child_env = os.environ.copy()
+        child_env.setdefault("HF_DATASETS_OFFLINE", "1")
+        child_env.setdefault("HF_HUB_OFFLINE", "1")
+        result = subprocess.run(
+            cmd,
+            check=False,
+            timeout=timeout_seconds,
+            capture_output=True,
+            text=True,
+            env=child_env,
+        )
         returncode = result.returncode
         stdout = result.stdout or ""
         stderr = result.stderr or ""
@@ -707,10 +717,10 @@ async def run_experiment(
 
     _require_provider_keys(experiment_config, models_config)
 
-    tracker = TaskTracker(output_jsonl=metrics_path)
     existing_metrics = _load_existing_metrics(metrics_path) if resume else {}
     existing_predictions = _load_existing_predictions(predictions_path) if resume else {}
 
+    # Pre-warm SWE-bench dataset once so per-task subprocesses can run in HF offline mode.
     ds = load_dataset(experiment_config.swebench.dataset, split=experiment_config.swebench.split)
     id_set = set(task_ids)
     tasks = [row for row in ds if row.get("instance_id") in id_set]
@@ -718,6 +728,7 @@ async def run_experiment(
     results: list[TaskMetrics] = []
     predictions: dict[str, str] = dict(existing_predictions)
 
+    pending_tasks: list[dict] = []
     for task in tasks:
         instance_id, _problem_statement, _repo, _difficulty = _safe_get_task_fields(task)
         if resume and instance_id in existing_metrics:
@@ -727,17 +738,21 @@ async def run_experiment(
             results.append(metrics)
             predictions[instance_id] = patch
             continue
+        pending_tasks.append(task)
 
+    def _run_task_blocking(task: dict) -> tuple[TaskMetrics, str]:
+        local_tracker = TaskTracker(output_jsonl=None)
+        instance_id, _problem_statement, repo, difficulty = _safe_get_task_fields(task)
         try:
             if experiment_config.experiment.prompt_profile == "guided":
-                metrics, patch = await _run_single_task_guided_probe(task, experiment_config, models_config, tracker, output_dir)
-            else:
-                metrics, patch = await _run_single_task_stub(task, experiment_config, models_config, tracker, output_dir)
+                return asyncio.run(
+                    _run_single_task_guided_probe(task, experiment_config, models_config, local_tracker, output_dir)
+                )
+            return asyncio.run(_run_single_task_stub(task, experiment_config, models_config, local_tracker, output_dir))
         except Exception as exc:  # pragma: no cover - safeguard path
-            instance_id, _problem_statement, repo, difficulty = _safe_get_task_fields(task)
             reviewer_model_name = experiment_config.reviewer.model if experiment_config.reviewer.enabled else None
             executor_spec = models_config.models[experiment_config.executor.model]
-            tracker.start_task(
+            local_tracker.start_task(
                 instance_id=instance_id,
                 experiment_config=experiment_config.experiment.name,
                 executor_model=executor_spec.model_name,
@@ -745,18 +760,34 @@ async def run_experiment(
                 difficulty=difficulty,
                 repo=repo,
             )
-            tracker.log_failure_class("runner_error")
-            tracker.log_outer_loop(passed=False)
-            metrics = tracker.finish_task(resolved=False)
-            patch = ""
+            local_tracker.log_failure_class("runner_error")
+            local_tracker.log_outer_loop(passed=False)
+            metrics = local_tracker.finish_task(resolved=False)
             exec_dir = output_dir / "execution_runs" / instance_id
             exec_dir.mkdir(parents=True, exist_ok=True)
             _write_task_runtime_event(
                 exec_dir,
                 {"event": "runner_exception", "error": str(exc), "failure_class": "runner_error"},
             )
-        results.append(metrics)
-        predictions[metrics.instance_id] = patch
+            return metrics, ""
+
+    workers = max(1, int(experiment_config.runtime.task_workers))
+    sem = asyncio.Semaphore(workers)
+
+    async def _run_with_limit(task: dict) -> tuple[TaskMetrics, str]:
+        async with sem:
+            return await asyncio.to_thread(_run_task_blocking, task)
+
+    if pending_tasks:
+        coro_tasks = [_run_with_limit(task) for task in pending_tasks]
+        for fut in asyncio.as_completed(coro_tasks):
+            metrics, patch = await fut
+            results.append(metrics)
+            predictions[metrics.instance_id] = patch
+
+    with metrics_path.open("w", encoding="utf-8") as f:
+        for m in results:
+            f.write(json.dumps(asdict(m), ensure_ascii=True) + "\n")
 
     with predictions_path.open("w", encoding="utf-8") as f:
         for task in tasks:
@@ -799,6 +830,12 @@ def run_minisweagent_swebench_baseline(
         raise ValueError("task_ids must not be empty")
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Pre-warm dataset once and run baseline workers from cache to avoid HF lock contention.
+    load_dataset(f"princeton-nlp/SWE-Bench_{subset.capitalize()}", split=split)
+
+    child_env = os.environ.copy()
+    child_env.setdefault("HF_DATASETS_OFFLINE", "1")
+    child_env.setdefault("HF_HUB_OFFLINE", "1")
     cmd = [
         "mini-extra",
         "swebench",
@@ -816,7 +853,7 @@ def run_minisweagent_swebench_baseline(
     for spec in config_specs:
         cmd.extend(["--config", spec])
 
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, env=child_env)
 
     preds_path = output_dir / "preds.json"
     if not preds_path.exists():
