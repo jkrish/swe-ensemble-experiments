@@ -33,12 +33,81 @@ def _safe_get_task_fields(task: dict) -> tuple[str, str, str, str]:
     return instance_id, problem_statement, repo, difficulty
 
 
+def _build_standard_instance_template(*, hint_block: str = "") -> str:
+    return (
+        "<pr_description>\n"
+        "Consider the following PR description:\n"
+        "{{task}}\n"
+        "</pr_description>\n\n"
+        f"{hint_block}"
+        "<instructions>\n"
+        "Use shell commands to investigate, implement, and verify the fix.\n"
+        "The repository is already installed with all dependencies.\n"
+        "Do not run pip install, setup.py, or build commands.\n"
+        "Edit source files directly and submit your patch.\n"
+        "Hard requirements:\n"
+        "1) Every response must include exactly one command block.\n"
+        "2) Do NOT run status-only commands like echo \"done\".\n"
+        "3) After edits, run: git diff > patch.txt\n"
+        "4) Final submission command MUST be exactly:\n"
+        "   echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt\n"
+        "5) Once you run the final submission command, stop.\n"
+        "</instructions>"
+    )
+
+
+def _build_guided_instance_template() -> str:
+    return (
+        "<pr_description>\n"
+        "Consider the following PR description:\n"
+        "{{task}}\n"
+        "</pr_description>\n\n"
+        "<instructions>\n"
+        "First explore the repository with shell commands, then produce <plan> tags for review.\n"
+        "After PLAN APPROVED, implement and verify the fix. The approved plan is guidance, not a strict lock.\n"
+        "The repository is already installed with all dependencies.\n"
+        "Do not run pip install, setup.py, or build commands.\n"
+        "Edit source files directly and submit your patch.\n"
+        "Hard requirements:\n"
+        "1) Every response must include exactly one command block.\n"
+        "2) Do NOT run status-only commands like echo \"done\".\n"
+        "3) After edits, run: git diff > patch.txt\n"
+        "4) Final submission command MUST be exactly:\n"
+        "   echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt\n"
+        "5) Once you run the final submission command, stop.\n"
+        "</instructions>"
+    )
+
+
 def _write_task_runtime_event(exec_dir: Path, event: dict) -> None:
     log_path = exec_dir / "task_runtime.log"
     payload = dict(event)
     payload["ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with log_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(payload, ensure_ascii=True) + "\n")
+
+
+def _collect_git_diff_from_env(env: Any, exec_root: Path, phase: str) -> str:
+    """Best-effort fallback when model does not submit explicitly."""
+    try:
+        out = env.execute({"command": "cd /testbed && git diff"})
+    except Exception as exc:
+        _write_task_runtime_event(
+            exec_root,
+            {"event": "executor_collect_diff_error", "phase": phase, "error": str(exc)},
+        )
+        return ""
+    diff = _normalize_patch_text(str(out.get("output", "") or ""))
+    _write_task_runtime_event(
+        exec_root,
+        {
+            "event": "executor_collect_diff",
+            "phase": phase,
+            "returncode": int(out.get("returncode", -1) or -1),
+            "patch_len": len(diff),
+        },
+    )
+    return diff
 
 
 def _sanitize_diff_path(raw: str, is_new: bool) -> str:
@@ -581,6 +650,9 @@ async def _run_single_task_posthoc_retry(
     tracker: TaskTracker,
     output_dir: Path,
 ) -> tuple[TaskMetrics, str]:
+    if exp.experiment.prompt_profile == "posthoc_retry_scoped":
+        return await _run_single_task_posthoc_retry_reuse_env(task, exp, models, tracker, output_dir)
+
     instance_id, problem_statement, repo, difficulty = _safe_get_task_fields(task)
     reviewer_model_name = exp.reviewer.model if exp.reviewer.enabled else None
     executor_spec = models.models[exp.executor.model]
@@ -712,6 +784,222 @@ async def _run_single_task_posthoc_retry(
     return tracker.finish_task(resolved=resolved), final_patch
 
 
+def _map_exit_status_to_failure(exit_status: str, patch: str) -> str | None:
+    status = str(exit_status or "").strip()
+    if patch.strip():
+        return None
+    if not status:
+        return "missing_traj"
+    return status.lower()
+
+
+async def _run_single_task_posthoc_retry_reuse_env(
+    task: dict,
+    exp: ExperimentConfig,
+    models: ModelsConfig,
+    tracker: TaskTracker,
+    output_dir: Path,
+) -> tuple[TaskMetrics, str]:
+    """Run posthoc scoped flow in one reused Docker environment per task."""
+    instance_id, problem_statement, repo, difficulty = _safe_get_task_fields(task)
+    reviewer_model_name = exp.reviewer.model if exp.reviewer.enabled else None
+    executor_spec = models.models[exp.executor.model]
+    reviewer_spec = models.models[exp.reviewer.model] if exp.reviewer.enabled and exp.reviewer.model else None
+
+    tracker.start_task(
+        instance_id=instance_id,
+        experiment_config=exp.experiment.name,
+        executor_model=executor_spec.model_name,
+        reviewer_model=reviewer_model_name,
+        difficulty=difficulty,
+        repo=repo,
+    )
+
+    exec_root = output_dir / "execution_runs" / instance_id
+    exec_root.mkdir(parents=True, exist_ok=True)
+
+    from minisweagent.agents import get_agent
+    from minisweagent.config import get_config_from_spec
+    from minisweagent.models import get_model
+    from minisweagent.run.benchmarks.swebench import get_sb_environment
+    from minisweagent.utils.serialize import recursive_merge
+
+    base_cfg = get_config_from_spec("swebench_backticks.yaml")
+    env_cfg = recursive_merge(base_cfg, {"environment": {"environment_class": "docker"}})
+    env = get_sb_environment(env_cfg, task)
+
+    def _run_attempt(
+        *,
+        model_name: str,
+        api_base: str | None,
+        instance_template: str,
+        step_limit: int,
+        traj_dir_name: str,
+        timeout_seconds: int,
+    ) -> tuple[str, str, Path]:
+        traj_dir = exec_root / traj_dir_name
+        traj_dir.mkdir(parents=True, exist_ok=True)
+        traj_path = traj_dir / f"{instance_id}.traj.json"
+        run_started = time.perf_counter()
+        model_cfg = {
+            "model_name": model_name,
+            "model_class": "litellm_textbased",
+            "cost_tracking": "ignore_errors",
+            "model_kwargs": {
+                "temperature": 0.0,
+                "drop_params": True,
+                "timeout": int(exp.runtime.model_timeout_seconds),
+            },
+        }
+        if api_base:
+            model_cfg["model_kwargs"]["api_base"] = api_base
+        agent_cfg = {
+            "agent_class": "coder42.agent.RobustDefaultAgent",
+            "system_template": str(base_cfg.get("agent", {}).get("system_template", "")),
+            "instance_template": instance_template,
+            "step_limit": int(step_limit),
+            "cost_limit": 0.0,
+            "output_path": traj_path,
+        }
+        model = get_model(config=model_cfg)
+        agent = get_agent(model, env, agent_cfg, default_type="interactive")
+        info = agent.run(problem_statement)
+        exit_status = str(info.get("exit_status", "") or "")
+        patch = _normalize_patch_text(str(info.get("submission", "") or ""))
+        if not patch.strip():
+            patch = _collect_git_diff_from_env(env, exec_root, traj_dir_name)
+        elapsed = time.perf_counter() - run_started
+        _write_task_runtime_event(
+            exec_root,
+            {
+                "event": "executor_reuse_run",
+                "phase": traj_dir_name,
+                "elapsed_seconds": round(elapsed, 3),
+                "timeout_seconds": timeout_seconds,
+                "exit_status": exit_status,
+                "patch_len": len(patch),
+            },
+        )
+        return patch, exit_status, traj_path
+
+    try:
+        hint_block = ""
+        attempt1_template = _build_standard_instance_template(hint_block=hint_block)
+        patch1, status1, traj1 = _run_attempt(
+            model_name=executor_spec.model_name,
+            api_base=executor_spec.api_base,
+            instance_template=attempt1_template,
+            step_limit=exp.runtime.step_limit,
+            traj_dir_name=instance_id,
+            timeout_seconds=exp.runtime.task_timeout_seconds,
+        )
+        fail1 = _map_exit_status_to_failure(status1, patch1)
+        tracker.log_outer_loop(passed=bool(patch1.strip()))
+        final_patch = patch1
+        final_failure = fail1
+
+        if reviewer_spec:
+            traj_summary = ""
+            try:
+                traj_data = json.loads(traj1.read_text(encoding="utf-8"))
+                traj_summary = _summarize_attempt_trajectory(traj_data)
+            except Exception:
+                traj_summary = "trajectory_unavailable"
+
+            reviewer_template = REVIEWER_POSTHOC_SCOPED_INSTANCE_TEMPLATE.format(
+                problem_statement=problem_statement,
+                repo_name=repo,
+                patch_text=(patch1[:12000] if patch1 else "(empty patch)"),
+                trajectory_summary=traj_summary[:4000],
+            )
+            review_patch, review_status, _review_traj = _run_attempt(
+                model_name=reviewer_spec.model_name,
+                api_base=reviewer_spec.api_base,
+                instance_template=reviewer_template,
+                step_limit=20,
+                traj_dir_name=f"{instance_id}_reviewer_scoped",
+                timeout_seconds=max(180, min(600, exp.runtime.model_timeout_seconds * 3)),
+            )
+            raw_review = review_patch if review_patch.strip() else ""
+            parsed = _parse_posthoc_review_response(raw_review)
+            decision = str(parsed.get("decision", "retry"))
+            confidence = float(parsed.get("confidence", 0.0) or 0.0)
+            reason = str(parsed.get("reason", "") or "")
+            key_hint = str(parsed.get("key_hint", "") or "")
+            tracker.log_review(
+                verdict="approve" if decision == "accept" else "revise",
+                confidence=confidence,
+                in_tokens=0,
+                out_tokens=0,
+                cost_usd=0.0,
+            )
+            tracker.log_plan_and_feedback(f"attempt1_patch_len={len(patch1)}", f"{decision}: {reason}")
+
+            review_row = {
+                "instance_id": instance_id,
+                "decision": decision,
+                "confidence": confidence,
+                "reason": reason,
+                "key_hint": key_hint,
+                "raw": raw_review,
+                "attempt1_patch_len": len(patch1),
+                "attempt1_failure_class": fail1,
+                "reviewer_exit_status": review_status,
+            }
+
+            should_retry = decision == "retry" or not patch1.strip()
+            if should_retry:
+                # Reuse same container but reset repository state before second attempt.
+                reset_out = env.execute({"command": "git restore . && git clean -fd"})
+                _write_task_runtime_event(
+                    exec_root,
+                    {
+                        "event": "executor_reuse_reset",
+                        "returncode": int(reset_out.get("returncode", -1) or -1),
+                        "output_tail": str(reset_out.get("output", "") or "")[-500:],
+                    },
+                )
+                hint = key_hint if key_hint else reason
+                hint_block = (
+                    "<retry_hint>\n"
+                    "A previous attempt may have missed something. Consider this guidance:\n"
+                    f"{hint}\n"
+                    "</retry_hint>\n\n"
+                )
+                attempt2_template = _build_standard_instance_template(hint_block=hint_block)
+                patch2, status2, _traj2 = _run_attempt(
+                    model_name=executor_spec.model_name,
+                    api_base=executor_spec.api_base,
+                    instance_template=attempt2_template,
+                    step_limit=exp.runtime.step_limit,
+                    traj_dir_name=f"{instance_id}_retry2",
+                    timeout_seconds=exp.runtime.task_timeout_seconds,
+                )
+                fail2 = _map_exit_status_to_failure(status2, patch2)
+                tracker.log_outer_loop(passed=bool(patch2.strip()))
+                if patch2.strip():
+                    final_patch = patch2
+                    final_failure = fail2
+                elif not patch1.strip():
+                    final_patch = patch2
+                    final_failure = fail2
+                review_row["attempt2_patch_len"] = len(patch2)
+                review_row["attempt2_failure_class"] = fail2
+
+            log_path = output_dir / "posthoc_review_logs.jsonl"
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(review_row, ensure_ascii=True) + "\n")
+
+        resolved = bool(final_patch.strip())
+        tracker.log_failure_class(final_failure)
+        return tracker.finish_task(resolved=resolved), final_patch
+    finally:
+        try:
+            env.cleanup()
+        except Exception:
+            pass
+
+
 def _execute_guided_prompt(
     *,
     instance_id: str,
@@ -731,23 +1019,7 @@ def _execute_guided_prompt(
     if review_log.exists():
         review_log.unlink()
 
-    instance_template = (
-        "<pr_description>\n"
-        "Consider the following PR description:\n"
-        "{{task}}\n"
-        "</pr_description>\n\n"
-        "<instructions>\n"
-        "First explore the repository with shell commands, then produce <plan> tags for review.\n"
-        "After PLAN APPROVED, implement and verify the fix. The approved plan is guidance, not a strict lock.\n"
-        "Hard requirements:\n"
-        "1) Every response must include exactly one command block.\n"
-        "2) Do NOT run status-only commands like echo \"done\".\n"
-        "3) After edits, run: git diff > patch.txt\n"
-        "4) Final submission command MUST be exactly:\n"
-        "   echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt\n"
-        "5) Once you run the final submission command, stop.\n"
-        "</instructions>"
-    )
+    instance_template = _build_guided_instance_template()
     override_cfg = {
         "model": {
             "model_name": executor_model_name,
@@ -827,23 +1099,7 @@ def _execute_standard_prompt_once(
             "</retry_hint>\n\n"
         )
 
-    instance_template = (
-        "<pr_description>\n"
-        "Consider the following PR description:\n"
-        "{{task}}\n"
-        "</pr_description>\n\n"
-        f"{hint_block}"
-        "<instructions>\n"
-        "Use shell commands to investigate, implement, and verify the fix.\n"
-        "Hard requirements:\n"
-        "1) Every response must include exactly one command block.\n"
-        "2) Do NOT run status-only commands like echo \"done\".\n"
-        "3) After edits, run: git diff > patch.txt\n"
-        "4) Final submission command MUST be exactly:\n"
-        "   echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt\n"
-        "5) Once you run the final submission command, stop.\n"
-        "</instructions>"
-    )
+    instance_template = _build_standard_instance_template(hint_block=hint_block)
     override_cfg = {
         "model": {
             "model_name": executor_model_name,
@@ -1120,26 +1376,19 @@ async def run_experiment(
             return metrics, ""
 
     workers = max(1, int(experiment_config.runtime.task_workers))
-    if workers == 1:
-        for task in pending_tasks:
-            metrics, patch = _run_task_blocking(task)
+    sem = asyncio.Semaphore(workers)
+
+    async def _run_with_limit(task: dict) -> tuple[TaskMetrics, str]:
+        async with sem:
+            return await asyncio.to_thread(_run_task_blocking, task)
+
+    if pending_tasks:
+        coro_tasks = [_run_with_limit(task) for task in pending_tasks]
+        for fut in asyncio.as_completed(coro_tasks):
+            metrics, patch = await fut
             results.append(metrics)
             predictions[metrics.instance_id] = patch
             _flush_outputs()
-    else:
-        sem = asyncio.Semaphore(workers)
-
-        async def _run_with_limit(task: dict) -> tuple[TaskMetrics, str]:
-            async with sem:
-                return await asyncio.to_thread(_run_task_blocking, task)
-
-        if pending_tasks:
-            coro_tasks = [_run_with_limit(task) for task in pending_tasks]
-            for fut in asyncio.as_completed(coro_tasks):
-                metrics, patch = await fut
-                results.append(metrics)
-                predictions[metrics.instance_id] = patch
-                _flush_outputs()
 
     _flush_outputs()
     _write_run_status(
