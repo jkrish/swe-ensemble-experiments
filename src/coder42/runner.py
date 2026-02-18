@@ -235,6 +235,30 @@ def _normalize_patch_text(patch: str) -> str:
     return normalized
 
 
+def _instance_image_ref(instance_id: str) -> str:
+    org, slug = instance_id.split("__", 1)
+    return f"docker.io/swebench/sweb.eval.x86_64.{org}_1776_{slug}:latest"
+
+
+def _ensure_instance_image_pulled(instance_id: str, timeout_seconds: int = 1800) -> None:
+    image = _instance_image_ref(instance_id)
+    inspect = subprocess.run(
+        ["docker", "image", "inspect", image],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if inspect.returncode == 0:
+        return
+    subprocess.run(
+        ["docker", "pull", image],
+        check=False,
+        timeout=timeout_seconds,
+        capture_output=True,
+        text=True,
+    )
+
+
 def _classify_subprocess_failure(
     *,
     timed_out: bool,
@@ -403,6 +427,8 @@ def _run_miniswebench_single_instance(
     traj_dir = exec_dir / instance_id
     traj_dir.mkdir(parents=True, exist_ok=True)
     traj_path = traj_dir / f"{instance_id}.traj.json"
+    # Warm image with a longer timeout to avoid mini-swe-agent container-start timeouts.
+    _ensure_instance_image_pulled(instance_id)
     cmd = [
         "mini-extra",
         "swebench-single",
