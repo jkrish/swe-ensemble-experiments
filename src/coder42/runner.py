@@ -110,6 +110,44 @@ def _collect_git_diff_from_env(env: Any, exec_root: Path, phase: str) -> str:
     return diff
 
 
+def _estimate_cost_from_tokens(input_tokens: int, output_tokens: int, model_spec: Any | None) -> float:
+    if not model_spec:
+        return 0.0
+    in_price = float(getattr(model_spec, "input_cost_per_1m", 0.0) or 0.0)
+    out_price = float(getattr(model_spec, "output_cost_per_1m", 0.0) or 0.0)
+    return (input_tokens / 1_000_000.0) * in_price + (output_tokens / 1_000_000.0) * out_price
+
+
+def _iter_usage_dicts(obj: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            usage = cur.get("usage")
+            if isinstance(usage, dict):
+                out.append(usage)
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return out
+
+
+def _extract_usage_from_traj(traj: dict[str, Any], model_spec: Any | None = None) -> tuple[int, int, float]:
+    input_tokens = 0
+    output_tokens = 0
+    cost_usd = 0.0
+    for msg in traj.get("messages", []):
+        extra = msg.get("extra", {})
+        for usage in _iter_usage_dicts(extra):
+            input_tokens += int(usage.get("prompt_tokens", usage.get("input_tokens", 0)) or 0)
+            output_tokens += int(usage.get("completion_tokens", usage.get("output_tokens", 0)) or 0)
+            cost_usd += float(usage.get("cost", 0.0) or 0.0)
+    if cost_usd <= 0.0:
+        cost_usd = _estimate_cost_from_tokens(input_tokens, output_tokens, model_spec)
+    return input_tokens, output_tokens, cost_usd
+
+
 def _sanitize_diff_path(raw: str, is_new: bool) -> str:
     path = raw.strip()
     if "\t" in path:
@@ -315,14 +353,23 @@ async def _run_single_task_stub(
         repo=repo,
     )
 
-    patch, failure_class = _execute_standard_prompt(
+    patch, failure_class, traj_path = _execute_standard_prompt_once(
         instance_id=instance_id,
         executor_model_name=executor_spec.model_name,
         executor_api_base=executor_spec.api_base,
         output_dir=output_dir,
         step_limit=exp.runtime.step_limit,
         task_timeout_seconds=exp.runtime.task_timeout_seconds,
+        hint_text=None,
+        run_suffix="",
     )
+    if traj_path and traj_path.exists():
+        try:
+            traj_data = json.loads(traj_path.read_text(encoding="utf-8"))
+            ex_in, ex_out, ex_cost = _extract_usage_from_traj(traj_data, executor_spec)
+            tracker.log_executor_tokens(ex_in, ex_out, ex_cost)
+        except Exception:
+            pass
     resolved = bool(patch.strip())
     tracker.log_outer_loop(passed=resolved)
     tracker.log_failure_class(failure_class)
@@ -495,7 +542,7 @@ def _invoke_posthoc_reviewer(
     model_timeout_seconds: int,
     model_max_retries: int,
     retry_backoff_seconds: int,
-) -> tuple[dict, str, int, int]:
+) -> tuple[dict, str, int, int, float]:
     prompt = REVIEWER_POSTHOC_PROMPT.format(
         problem_statement=problem_statement,
         repo_name=repo_name,
@@ -519,8 +566,11 @@ def _invoke_posthoc_reviewer(
             usage = resp.get("usage", {})
             in_tok = int(usage.get("prompt_tokens", 0) or 0)
             out_tok = int(usage.get("completion_tokens", 0) or 0)
+            cost_usd = float(usage.get("cost", 0.0) or 0.0)
+            if cost_usd <= 0.0:
+                cost_usd = _estimate_cost_from_tokens(in_tok, out_tok, reviewer_spec)
             parsed = _parse_posthoc_review_response(raw)
-            return parsed, raw, in_tok, out_tok
+            return parsed, raw, in_tok, out_tok, cost_usd
         except Exception as exc:  # pragma: no cover - external provider error path
             last_error = exc
             if attempt >= model_max_retries:
@@ -540,7 +590,7 @@ def _invoke_posthoc_reviewer_scoped(
     trajectory_summary: str,
     output_dir: Path,
     model_timeout_seconds: int,
-) -> tuple[dict, str, int, int]:
+) -> tuple[dict, str, int, int, float, str]:
     probe_dir = output_dir / "execution_runs" / f"{instance_id}_reviewer_scoped"
     probe_dir.mkdir(parents=True, exist_ok=True)
     instance_template = REVIEWER_POSTHOC_SCOPED_INSTANCE_TEMPLATE.format(
@@ -581,7 +631,9 @@ def _invoke_posthoc_reviewer_scoped(
     traj = json.loads(traj_path.read_text(encoding="utf-8"))
     raw = str(traj.get("info", {}).get("submission", "") or "").strip()
     parsed = _parse_posthoc_review_response(raw)
-    return parsed, raw, 0, 0
+    in_tok, out_tok, cost_usd = _extract_usage_from_traj(traj, reviewer_spec)
+    exit_status = str(traj.get("info", {}).get("exit_status", "") or "")
+    return parsed, raw, in_tok, out_tok, cost_usd, exit_status
 
 
 async def _run_single_task_guided_probe(
@@ -605,7 +657,7 @@ async def _run_single_task_guided_probe(
         repo=repo,
     )
 
-    patch, failure_class = _execute_guided_prompt(
+    patch, failure_class, traj_path = _execute_guided_prompt(
         instance_id=instance_id,
         repo_name=repo,
         executor_model_name=executor_spec.model_name,
@@ -617,6 +669,13 @@ async def _run_single_task_guided_probe(
         approval_confidence=exp.loop.approval_confidence,
         max_inner_loops=exp.loop.max_inner_loops,
     )
+    if traj_path and traj_path.exists():
+        try:
+            traj_data = json.loads(traj_path.read_text(encoding="utf-8"))
+            ex_in, ex_out, ex_cost = _extract_usage_from_traj(traj_data, executor_spec)
+            tracker.log_executor_tokens(ex_in, ex_out, ex_cost)
+        except Exception:
+            pass
 
     exec_dir = output_dir / "execution_runs" / instance_id
     round_logs = _load_plan_review_rows(exec_dir / "plan_review_logs.jsonl")
@@ -650,7 +709,9 @@ async def _run_single_task_posthoc_retry(
     tracker: TaskTracker,
     output_dir: Path,
 ) -> tuple[TaskMetrics, str]:
-    if exp.experiment.prompt_profile == "posthoc_retry_scoped":
+    # Reuse mode is currently opt-in because long-running agent calls in that
+    # path can stall completion; default path keeps subprocess timeouts enforced.
+    if exp.experiment.prompt_profile == "posthoc_retry_scoped" and os.getenv("CODER42_ENABLE_REUSE_ENV") == "1":
         return await _run_single_task_posthoc_retry_reuse_env(task, exp, models, tracker, output_dir)
 
     instance_id, problem_statement, repo, difficulty = _safe_get_task_fields(task)
@@ -676,6 +737,14 @@ async def _run_single_task_posthoc_retry(
         task_timeout_seconds=exp.runtime.task_timeout_seconds,
         hint_text=None,
     )
+    traj1_data: dict[str, Any] | None = None
+    if traj1 and traj1.exists():
+        try:
+            traj1_data = json.loads(traj1.read_text(encoding="utf-8"))
+            ex_in, ex_out, ex_cost = _extract_usage_from_traj(traj1_data, executor_spec)
+            tracker.log_executor_tokens(ex_in, ex_out, ex_cost)
+        except Exception:
+            traj1_data = None
     tracker.log_outer_loop(passed=bool(patch1.strip()))
 
     final_patch = patch1
@@ -684,17 +753,20 @@ async def _run_single_task_posthoc_retry(
 
     if reviewer_spec:
         traj_summary = ""
-        if traj1 and traj1.exists():
+        if traj1_data is not None:
+            traj_summary = _summarize_attempt_trajectory(traj1_data)
+        elif traj1 and traj1.exists():
             try:
-                traj_data = json.loads(traj1.read_text(encoding="utf-8"))
-                traj_summary = _summarize_attempt_trajectory(traj_data)
+                traj_summary = _summarize_attempt_trajectory(json.loads(traj1.read_text(encoding="utf-8")))
             except Exception:
                 traj_summary = "trajectory_unavailable"
 
         use_scoped_probe = exp.experiment.prompt_profile == "posthoc_retry_scoped"
+        review_cost = 0.0
+        reviewer_exit_status = ""
         try:
             if use_scoped_probe:
-                parsed, raw, in_tok, out_tok = _invoke_posthoc_reviewer_scoped(
+                parsed, raw, in_tok, out_tok, review_cost, reviewer_exit_status = _invoke_posthoc_reviewer_scoped(
                     instance_id=instance_id,
                     reviewer_spec=reviewer_spec,
                     problem_statement=problem_statement,
@@ -705,7 +777,7 @@ async def _run_single_task_posthoc_retry(
                     model_timeout_seconds=exp.runtime.model_timeout_seconds,
                 )
             else:
-                parsed, raw, in_tok, out_tok = _invoke_posthoc_reviewer(
+                parsed, raw, in_tok, out_tok, review_cost = _invoke_posthoc_reviewer(
                     reviewer_spec=reviewer_spec,
                     problem_statement=problem_statement,
                     repo_name=repo,
@@ -716,7 +788,7 @@ async def _run_single_task_posthoc_retry(
                     retry_backoff_seconds=exp.runtime.retry_backoff_seconds,
                 )
         except Exception:
-            parsed, raw, in_tok, out_tok = _invoke_posthoc_reviewer(
+            parsed, raw, in_tok, out_tok, review_cost = _invoke_posthoc_reviewer(
                 reviewer_spec=reviewer_spec,
                 problem_statement=problem_statement,
                 repo_name=repo,
@@ -735,7 +807,7 @@ async def _run_single_task_posthoc_retry(
             confidence=confidence,
             in_tokens=in_tok,
             out_tokens=out_tok,
-            cost_usd=0.0,
+            cost_usd=review_cost,
         )
         tracker.log_plan_and_feedback(f"attempt1_patch_len={len(patch1)}", f"{decision}: {reason}")
 
@@ -746,8 +818,12 @@ async def _run_single_task_posthoc_retry(
             "reason": reason,
             "key_hint": key_hint,
             "raw": raw,
+            "reviewer_input_tokens": in_tok,
+            "reviewer_output_tokens": out_tok,
+            "reviewer_cost_usd": review_cost,
             "attempt1_patch_len": len(patch1),
             "attempt1_failure_class": fail1,
+            "reviewer_exit_status": reviewer_exit_status,
         }
 
         should_retry = decision == "retry" or not patch1.strip()
@@ -763,6 +839,13 @@ async def _run_single_task_posthoc_retry(
                 hint_text=hint,
                 run_suffix="_retry2",
             )
+            if _traj2 and _traj2.exists():
+                try:
+                    traj2_data = json.loads(_traj2.read_text(encoding="utf-8"))
+                    ex2_in, ex2_out, ex2_cost = _extract_usage_from_traj(traj2_data, executor_spec)
+                    tracker.log_executor_tokens(ex2_in, ex2_out, ex2_cost)
+                except Exception:
+                    pass
             tracker.log_outer_loop(passed=bool(patch2.strip()))
             if patch2.strip():
                 final_patch = patch2
@@ -893,6 +976,12 @@ async def _run_single_task_posthoc_retry_reuse_env(
             traj_dir_name=instance_id,
             timeout_seconds=exp.runtime.task_timeout_seconds,
         )
+        try:
+            traj1_data = json.loads(traj1.read_text(encoding="utf-8"))
+            ex1_in, ex1_out, ex1_cost = _extract_usage_from_traj(traj1_data, executor_spec)
+            tracker.log_executor_tokens(ex1_in, ex1_out, ex1_cost)
+        except Exception:
+            traj1_data = None
         fail1 = _map_exit_status_to_failure(status1, patch1)
         tracker.log_outer_loop(passed=bool(patch1.strip()))
         final_patch = patch1
@@ -900,10 +989,9 @@ async def _run_single_task_posthoc_retry_reuse_env(
 
         if reviewer_spec:
             traj_summary = ""
-            try:
-                traj_data = json.loads(traj1.read_text(encoding="utf-8"))
-                traj_summary = _summarize_attempt_trajectory(traj_data)
-            except Exception:
+            if traj1_data is not None:
+                traj_summary = _summarize_attempt_trajectory(traj1_data)
+            else:
                 traj_summary = "trajectory_unavailable"
 
             reviewer_template = REVIEWER_POSTHOC_SCOPED_INSTANCE_TEMPLATE.format(
@@ -920,6 +1008,12 @@ async def _run_single_task_posthoc_retry_reuse_env(
                 traj_dir_name=f"{instance_id}_reviewer_scoped",
                 timeout_seconds=max(180, min(600, exp.runtime.model_timeout_seconds * 3)),
             )
+            review_in, review_out, review_cost = 0, 0, 0.0
+            try:
+                review_traj_data = json.loads(_review_traj.read_text(encoding="utf-8"))
+                review_in, review_out, review_cost = _extract_usage_from_traj(review_traj_data, reviewer_spec)
+            except Exception:
+                pass
             raw_review = review_patch if review_patch.strip() else ""
             parsed = _parse_posthoc_review_response(raw_review)
             decision = str(parsed.get("decision", "retry"))
@@ -929,9 +1023,9 @@ async def _run_single_task_posthoc_retry_reuse_env(
             tracker.log_review(
                 verdict="approve" if decision == "accept" else "revise",
                 confidence=confidence,
-                in_tokens=0,
-                out_tokens=0,
-                cost_usd=0.0,
+                in_tokens=review_in,
+                out_tokens=review_out,
+                cost_usd=review_cost,
             )
             tracker.log_plan_and_feedback(f"attempt1_patch_len={len(patch1)}", f"{decision}: {reason}")
 
@@ -942,6 +1036,9 @@ async def _run_single_task_posthoc_retry_reuse_env(
                 "reason": reason,
                 "key_hint": key_hint,
                 "raw": raw_review,
+                "reviewer_input_tokens": review_in,
+                "reviewer_output_tokens": review_out,
+                "reviewer_cost_usd": review_cost,
                 "attempt1_patch_len": len(patch1),
                 "attempt1_failure_class": fail1,
                 "reviewer_exit_status": review_status,
@@ -975,6 +1072,12 @@ async def _run_single_task_posthoc_retry_reuse_env(
                     traj_dir_name=f"{instance_id}_retry2",
                     timeout_seconds=exp.runtime.task_timeout_seconds,
                 )
+                try:
+                    traj2_data = json.loads(_traj2.read_text(encoding="utf-8"))
+                    ex2_in, ex2_out, ex2_cost = _extract_usage_from_traj(traj2_data, executor_spec)
+                    tracker.log_executor_tokens(ex2_in, ex2_out, ex2_cost)
+                except Exception:
+                    pass
                 fail2 = _map_exit_status_to_failure(status2, patch2)
                 tracker.log_outer_loop(passed=bool(patch2.strip()))
                 if patch2.strip():
@@ -1012,7 +1115,7 @@ def _execute_guided_prompt(
     task_timeout_seconds: int,
     approval_confidence: float,
     max_inner_loops: int,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, Path | None]:
     exec_dir = output_dir / "execution_runs" / instance_id
     exec_dir.mkdir(parents=True, exist_ok=True)
     review_log = exec_dir / "plan_review_logs.jsonl"
@@ -1064,15 +1167,15 @@ def _execute_guided_prompt(
         agent_class="coder42.agent.GuidedAgent",
     )
     if not traj_path:
-        return "", failure_class
+        return "", failure_class, None
 
     traj = json.loads(traj_path.read_text(encoding="utf-8"))
     info = traj.get("info", {})
     exit_status = str(info.get("exit_status", ""))
     patch = _normalize_patch_text(str(info.get("submission", "") or ""))
     if exit_status and exit_status != "Submitted" and not patch.strip():
-        return "", exit_status.lower()
-    return patch, None
+        return "", exit_status.lower(), traj_path
+    return patch, None, traj_path
 
 
 def _execute_standard_prompt_once(
@@ -1483,6 +1586,9 @@ def run_minisweagent_swebench_baseline(
             model_stats = info.get("model_stats", {})
             row = metadata.get(instance_id, {})
             patch = pred.get("model_patch", "") or ""
+            ex_in, ex_out, ex_cost = _extract_usage_from_traj(traj, None)
+            if ex_cost <= 0.0:
+                ex_cost = float(model_stats.get("instance_cost", 0.0) or 0.0)
 
             item = TaskMetrics(
                 instance_id=instance_id,
@@ -1494,14 +1600,14 @@ def run_minisweagent_swebench_baseline(
                 escalated=False,
                 escalation_model=None,
                 resolved=bool(patch.strip()),
-                executor_input_tokens=0,
-                executor_output_tokens=0,
-                executor_cost_usd=float(model_stats.get("instance_cost", 0.0) or 0.0),
+                executor_input_tokens=ex_in,
+                executor_output_tokens=ex_out,
+                executor_cost_usd=ex_cost,
                 reviewer_input_tokens=0,
                 reviewer_output_tokens=0,
                 reviewer_cost_usd=0.0,
                 escalation_cost_usd=0.0,
-                total_cost_usd=float(model_stats.get("instance_cost", 0.0) or 0.0),
+                total_cost_usd=ex_cost,
                 wall_time_seconds=0.0,
                 reviewer_verdicts=[],
                 reviewer_confidences=[],

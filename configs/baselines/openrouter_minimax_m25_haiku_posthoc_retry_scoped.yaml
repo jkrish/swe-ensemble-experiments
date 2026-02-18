@@ -1,0 +1,33 @@
+experiment:
+  name: "openrouter_minimax_m25_haiku_posthoc_retry_scoped"
+  description: "OpenRouter MiniMax M2.5 executor with OpenRouter Haiku scoped posthoc review"
+  prompt_profile: "posthoc_retry_scoped"
+
+executor:
+  model: minimax-m2.5-openrouter
+
+reviewer:
+  model: haiku-openrouter
+  enabled: true
+
+escalation:
+  enabled: false
+
+loop:
+  max_inner_loops: 1
+  max_outer_loops: 1
+  approval_confidence: 0.6
+  escalation_confidence: 0.3
+
+swebench:
+  dataset: "SWE-bench/SWE-bench_Verified"
+  split: "test"
+  environment: docker
+
+runtime:
+  step_limit: 30
+  task_workers: 10
+  task_timeout_seconds: 360
+  model_timeout_seconds: 90
+  model_max_retries: 2
+  retry_backoff_seconds: 1
