@@ -10,14 +10,14 @@ import os
 import re
 import subprocess
 import time
+from typing import Any
 import yaml
 
 from datasets import load_dataset
 from litellm import completion
 
 from coder42.config import ExperimentConfig, ModelsConfig
-from coder42.prompts import SYSTEM_PROMPT_PLAN_ONLY
-from coder42.reviewer import ReviewerModel
+from coder42.prompts import REVIEWER_POSTHOC_PROMPT, SYSTEM_PROMPT_GUIDED
 from coder42.tracker import TaskMetrics, TaskTracker
 
 
@@ -256,63 +256,267 @@ async def _run_single_task_stub(
     return tracker.finish_task(resolved=resolved), patch
 
 
-def _extract_plan(text: str) -> str | None:
-    match = re.search(r"<plan>(.*?)</plan>", text, flags=re.DOTALL | re.IGNORECASE)
-    if not match:
-        return None
-    return match.group(1).strip() or None
+def _load_plan_review_rows(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    rows: list[dict] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except Exception:
+                continue
+    return rows
 
 
-def _executor_plan_prompt(problem_statement: str, previous_feedback: str | None = None) -> list[dict]:
-    user = (
-        "Issue to solve:\n"
-        f"{problem_statement}\n\n"
-        "Output ONLY a plan in <plan>...</plan> tags. Do not include commands."
-    )
-    if previous_feedback:
-        user += f"\n\nReviewer feedback from previous round:\n{previous_feedback}\nRevise the plan."
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT_PLAN_ONLY},
-        {"role": "user", "content": user},
+def _run_miniswebench_single_instance(
+    *,
+    instance_id: str,
+    exec_dir: Path,
+    override_path: Path,
+    timeout_seconds: int,
+    agent_class: str | None = None,
+) -> tuple[Path | None, str | None]:
+    traj_dir = exec_dir / instance_id
+    traj_dir.mkdir(parents=True, exist_ok=True)
+    traj_path = traj_dir / f"{instance_id}.traj.json"
+    cmd = [
+        "mini-extra",
+        "swebench-single",
+        "--subset",
+        "verified",
+        "--split",
+        "test",
+        "--instance",
+        instance_id,
+        "--output",
+        str(traj_path),
+        "--config",
+        "swebench_backticks.yaml",
+        "--config",
+        str(override_path),
+        "--exit-immediately",
+        "--yolo",
     ]
+    if agent_class:
+        cmd.extend(["--agent-class", agent_class])
+
+    started = time.perf_counter()
+    timed_out = False
+    returncode: int | None = None
+    stdout = ""
+    stderr = ""
+    try:
+        child_env = os.environ.copy()
+        child_env.setdefault("HF_DATASETS_OFFLINE", "1")
+        child_env.setdefault("HF_HUB_OFFLINE", "1")
+        result = subprocess.run(
+            cmd,
+            check=False,
+            timeout=timeout_seconds,
+            capture_output=True,
+            text=True,
+            env=child_env,
+        )
+        returncode = result.returncode
+        stdout = result.stdout or ""
+        stderr = result.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+
+    elapsed = time.perf_counter() - started
+    _write_task_runtime_event(
+        exec_dir,
+        {
+            "event": "executor_run_single",
+            "cmd": cmd,
+            "elapsed_seconds": round(elapsed, 3),
+            "timeout_seconds": timeout_seconds,
+            "timed_out": timed_out,
+            "returncode": returncode,
+            "has_traj": traj_path.exists(),
+            "stderr_tail": stderr[-1000:],
+            "stdout_tail": stdout[-1000:],
+        },
+    )
+    if timed_out:
+        return None, "timeout"
+    if returncode != 0:
+        low = f"{stdout}\n{stderr}".lower()
+        if "unknown agent type" in low:
+            return None, "agent_config_error"
+        if "unauthorized" in low or "api key" in low:
+            return None, "auth_error"
+        return None, "subprocess_error"
+    if not traj_path.exists():
+        return None, "missing_traj"
+    return traj_path, None
 
 
-def _invoke_executor_plan(
-    model_name: str,
-    api_base: str | None,
+def _extract_last_commands_from_traj(traj: dict, limit: int = 6) -> list[str]:
+    cmds: list[str] = []
+    pattern = re.compile(r"```mswea_bash_command\n(.*?)\n```", flags=re.DOTALL)
+    for m in traj.get("messages", []):
+        if m.get("role") != "assistant":
+            continue
+        content = str(m.get("content", ""))
+        mm = pattern.search(content)
+        if not mm:
+            continue
+        cmd = mm.group(1).strip().replace("\n", " && ")
+        if cmd:
+            cmds.append(cmd)
+    return cmds[-limit:]
+
+
+def _summarize_attempt_trajectory(traj: dict) -> str:
+    messages = traj.get("messages", [])
+    format_errors = sum(
+        1 for m in messages if m.get("role") == "user" and "Format error:" in str(m.get("content", ""))
+    )
+    plans = sum(1 for m in messages if m.get("role") == "assistant" and "<plan>" in str(m.get("content", "")))
+    exit_status = str(traj.get("info", {}).get("exit_status", ""))
+    last_cmds = _extract_last_commands_from_traj(traj)
+    return (
+        f"exit_status={exit_status}; format_errors={format_errors}; plans={plans}; "
+        f"last_commands={last_cmds}"
+    )
+
+
+def _parse_posthoc_review_response(text: str) -> dict:
+    candidate = text.strip()
+    match = re.search(r"\{.*\}", candidate, flags=re.DOTALL)
+    if match:
+        candidate = match.group(0)
+    try:
+        parsed = json.loads(candidate)
+    except Exception:
+        return {
+            "decision": "retry",
+            "confidence": 0.0,
+            "reason": "Invalid reviewer JSON; defaulting to retry.",
+            "key_hint": "Target root cause with minimal code change.",
+        }
+    decision = str(parsed.get("decision", "retry")).lower()
+    if decision not in {"accept", "retry"}:
+        decision = "retry"
+    confidence = float(parsed.get("confidence", 0.0) or 0.0)
+    confidence = max(0.0, min(1.0, confidence))
+    reason = str(parsed.get("reason", "") or "").strip()
+    key_hint = str(parsed.get("key_hint", "") or "").strip()
+    return {"decision": decision, "confidence": confidence, "reason": reason, "key_hint": key_hint}
+
+
+def _invoke_posthoc_reviewer(
+    *,
+    reviewer_spec: Any,
     problem_statement: str,
-    previous_feedback: str | None,
+    repo_name: str,
+    patch_text: str,
+    trajectory_summary: str,
     model_timeout_seconds: int,
     model_max_retries: int,
     retry_backoff_seconds: int,
-) -> tuple[str, int, int]:
+) -> tuple[dict, str, int, int]:
+    prompt = REVIEWER_POSTHOC_PROMPT.format(
+        problem_statement=problem_statement,
+        repo_name=repo_name,
+        patch_text=(patch_text[:12000] if patch_text else "(empty patch)"),
+        trajectory_summary=trajectory_summary[:4000],
+    )
     kwargs = {
-        "model": model_name,
-        "messages": _executor_plan_prompt(problem_statement, previous_feedback),
-        "max_tokens": 1200,
-        "extra_body": {"think": False},
+        "model": reviewer_spec.model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": int(reviewer_spec.max_tokens),
         "timeout": model_timeout_seconds,
     }
-    if api_base:
-        kwargs["api_base"] = api_base
+    if reviewer_spec.api_base:
+        kwargs["api_base"] = reviewer_spec.api_base
 
     last_error: Exception | None = None
     for attempt in range(model_max_retries + 1):
         try:
             resp = completion(**kwargs)
-            text = resp["choices"][0]["message"]["content"] or ""
+            raw = str(resp["choices"][0]["message"]["content"] or "")
             usage = resp.get("usage", {})
-            return text, int(usage.get("prompt_tokens", 0) or 0), int(usage.get("completion_tokens", 0) or 0)
+            in_tok = int(usage.get("prompt_tokens", 0) or 0)
+            out_tok = int(usage.get("completion_tokens", 0) or 0)
+            parsed = _parse_posthoc_review_response(raw)
+            return parsed, raw, in_tok, out_tok
         except Exception as exc:  # pragma: no cover - external provider error path
             last_error = exc
             if attempt >= model_max_retries:
                 break
             sleep_seconds = retry_backoff_seconds * (2**attempt)
             time.sleep(sleep_seconds)
-    raise RuntimeError(f"Executor plan call failed after retries: {last_error}")
+    raise RuntimeError(f"Posthoc reviewer call failed after retries: {last_error}")
 
 
 async def _run_single_task_guided_probe(
+    task: dict,
+    exp: ExperimentConfig,
+    models: ModelsConfig,
+    tracker: TaskTracker,
+    output_dir: Path,
+) -> tuple[TaskMetrics, str]:
+    instance_id, _problem_statement, repo, difficulty = _safe_get_task_fields(task)
+    reviewer_model_name = exp.reviewer.model if exp.reviewer.enabled else None
+    executor_spec = models.models[exp.executor.model]
+    reviewer_spec = models.models[exp.reviewer.model] if exp.reviewer.enabled and exp.reviewer.model else None
+
+    tracker.start_task(
+        instance_id=instance_id,
+        experiment_config=exp.experiment.name,
+        executor_model=executor_spec.model_name,
+        reviewer_model=reviewer_model_name,
+        difficulty=difficulty,
+        repo=repo,
+    )
+
+    patch, failure_class = _execute_guided_prompt(
+        instance_id=instance_id,
+        repo_name=repo,
+        executor_model_name=executor_spec.model_name,
+        executor_api_base=executor_spec.api_base,
+        reviewer_spec=reviewer_spec,
+        output_dir=output_dir,
+        step_limit=exp.runtime.step_limit,
+        task_timeout_seconds=exp.runtime.task_timeout_seconds,
+        approval_confidence=exp.loop.approval_confidence,
+        max_inner_loops=exp.loop.max_inner_loops,
+    )
+
+    exec_dir = output_dir / "execution_runs" / instance_id
+    round_logs = _load_plan_review_rows(exec_dir / "plan_review_logs.jsonl")
+    for row in round_logs:
+        tracker.log_plan_and_feedback(str(row.get("plan", "") or ""), str(row.get("reviewer_feedback", "") or ""))
+        tracker.log_review(
+            verdict=str(row.get("reviewer_verdict", "revise")),
+            confidence=float(row.get("reviewer_confidence", 0.0) or 0.0),
+            in_tokens=int(row.get("reviewer_input_tokens", 0) or 0),
+            out_tokens=int(row.get("reviewer_output_tokens", 0) or 0),
+            cost_usd=float(row.get("reviewer_cost_usd", 0.0) or 0.0),
+        )
+
+    merged_log = output_dir / "plan_review_logs.jsonl"
+    with merged_log.open("a", encoding="utf-8") as f:
+        for row in round_logs:
+            row = dict(row)
+            row["instance_id"] = instance_id
+            f.write(json.dumps(row, ensure_ascii=True) + "\n")
+
+    resolved = bool(patch.strip())
+    tracker.log_outer_loop(passed=resolved)
+    tracker.log_failure_class(failure_class)
+    return tracker.finish_task(resolved=resolved), patch
+
+
+async def _run_single_task_posthoc_retry(
     task: dict,
     exp: ExperimentConfig,
     models: ModelsConfig,
@@ -333,161 +537,125 @@ async def _run_single_task_guided_probe(
         repo=repo,
     )
 
-    reviewer = None
+    patch1, fail1, traj1 = _execute_standard_prompt_once(
+        instance_id=instance_id,
+        executor_model_name=executor_spec.model_name,
+        executor_api_base=executor_spec.api_base,
+        output_dir=output_dir,
+        step_limit=exp.runtime.step_limit,
+        task_timeout_seconds=exp.runtime.task_timeout_seconds,
+        hint_text=None,
+    )
+    tracker.log_outer_loop(passed=bool(patch1.strip()))
+
+    final_patch = patch1
+    final_failure = fail1
+    review_row: dict[str, Any] | None = None
+
     if reviewer_spec:
-        reviewer = ReviewerModel(
-            model_name=reviewer_spec.model_name,
-            api_config={
-                "provider": reviewer_spec.provider,
-                "api_base": reviewer_spec.api_base,
-                "max_tokens": reviewer_spec.max_tokens,
-            },
-            input_cost_per_1m=reviewer_spec.input_cost_per_1m,
-            output_cost_per_1m=reviewer_spec.output_cost_per_1m,
+        traj_summary = ""
+        if traj1 and traj1.exists():
+            try:
+                traj_data = json.loads(traj1.read_text(encoding="utf-8"))
+                traj_summary = _summarize_attempt_trajectory(traj_data)
+            except Exception:
+                traj_summary = "trajectory_unavailable"
+
+        parsed, raw, in_tok, out_tok = _invoke_posthoc_reviewer(
+            reviewer_spec=reviewer_spec,
+            problem_statement=problem_statement,
+            repo_name=repo,
+            patch_text=patch1,
+            trajectory_summary=traj_summary,
+            model_timeout_seconds=exp.runtime.model_timeout_seconds,
+            model_max_retries=exp.runtime.model_max_retries,
+            retry_backoff_seconds=exp.runtime.retry_backoff_seconds,
         )
-
-    approval_conf = exp.loop.approval_confidence
-    max_inner = max(1, exp.loop.max_inner_loops or 1)
-    previous_feedback: str | None = None
-    approved = False
-    approved_plan = ""
-    last_plan = ""
-    round_logs: list[dict] = []
-    planning_failed = False
-
-    for i in range(1, max_inner + 1):
-        try:
-            raw_plan_response, in_tok, out_tok = _invoke_executor_plan(
-                model_name=executor_spec.model_name,
-                api_base=executor_spec.api_base,
-                problem_statement=problem_statement,
-                previous_feedback=previous_feedback,
-                model_timeout_seconds=exp.runtime.model_timeout_seconds,
-                model_max_retries=exp.runtime.model_max_retries,
-                retry_backoff_seconds=exp.runtime.retry_backoff_seconds,
-            )
-        except Exception as exc:  # pragma: no cover - provider failure path
-            planning_failed = True
-            round_logs.append(
-                {
-                    "instance_id": instance_id,
-                    "round": i,
-                    "planner_error": str(exc),
-                }
-            )
-            break
-        tracker.log_executor_tokens(in_tok, out_tok, cost_usd=0.0)
-        plan = _extract_plan(raw_plan_response) or raw_plan_response.strip()
-        last_plan = plan
-
-        verdict = "revise"
-        confidence = 0.0
-        feedback = "No reviewer configured."
-        key_hint = ""
-        raw_review = ""
-        r_in = 0
-        r_out = 0
-        r_cost = 0.0
-
-        if reviewer:
-            review = await reviewer.review(
-                problem_statement=problem_statement,
-                repo_name=repo,
-                plan=plan,
-                previous_feedback=previous_feedback,
-            )
-            verdict = review.verdict
-            confidence = review.confidence
-            feedback = review.feedback
-            key_hint = review.key_hint
-            raw_review = review.raw_response
-            r_in = review.input_tokens
-            r_out = review.output_tokens
-            r_cost = review.cost_usd
-            tracker.log_review(verdict, confidence, r_in, r_out, r_cost)
-        else:
-            verdict = "approve"
-            confidence = 1.0
-            feedback = "No reviewer configured; executing approved plan directly."
-
-        tracker.log_plan_and_feedback(plan, feedback)
-        round_logs.append(
-            {
-                "instance_id": instance_id,
-                "round": i,
-                "executor_raw": raw_plan_response,
-                "plan": plan,
-                "reviewer_verdict": verdict,
-                "reviewer_confidence": confidence,
-                "reviewer_feedback": feedback,
-                "reviewer_key_hint": key_hint,
-                "reviewer_raw": raw_review,
-                "executor_prompt_tokens": in_tok,
-                "executor_completion_tokens": out_tok,
-                "reviewer_input_tokens": r_in,
-                "reviewer_output_tokens": r_out,
-            }
+        decision = parsed["decision"]
+        confidence = float(parsed["confidence"])
+        reason = str(parsed["reason"] or "")
+        key_hint = str(parsed["key_hint"] or "")
+        tracker.log_review(
+            verdict="approve" if decision == "accept" else "revise",
+            confidence=confidence,
+            in_tokens=in_tok,
+            out_tokens=out_tok,
+            cost_usd=0.0,
         )
+        tracker.log_plan_and_feedback(f"attempt1_patch_len={len(patch1)}", f"{decision}: {reason}")
 
-        # In guided-review mode, only explicit approval ends review early.
-        # Otherwise iterate up to max_inner rounds and execute the latest plan.
-        if verdict == "approve":
-            approved = True
-            approved_plan = plan
-            break
-        previous_feedback = feedback
+        review_row = {
+            "instance_id": instance_id,
+            "decision": decision,
+            "confidence": confidence,
+            "reason": reason,
+            "key_hint": key_hint,
+            "raw": raw,
+            "attempt1_patch_len": len(patch1),
+            "attempt1_failure_class": fail1,
+        }
 
-    patch = ""
-    failure_class: str | None = "planner_error" if planning_failed else None
-    if not approved and last_plan:
-        approved_plan = last_plan
-    if approved_plan:
-        patch, failure_class = _execute_with_approved_plan(
-            instance_id=instance_id,
-            approved_plan=approved_plan,
-            executor_model_name=executor_spec.model_name,
-            executor_api_base=executor_spec.api_base,
-            output_dir=output_dir,
-            step_limit=exp.runtime.step_limit,
-            task_timeout_seconds=exp.runtime.task_timeout_seconds,
-        )
+        should_retry = decision == "retry" or not patch1.strip()
+        if should_retry:
+            hint = key_hint if key_hint else reason
+            patch2, fail2, _traj2 = _execute_standard_prompt_once(
+                instance_id=instance_id,
+                executor_model_name=executor_spec.model_name,
+                executor_api_base=executor_spec.api_base,
+                output_dir=output_dir,
+                step_limit=exp.runtime.step_limit,
+                task_timeout_seconds=exp.runtime.task_timeout_seconds,
+                hint_text=hint,
+                run_suffix="_retry2",
+            )
+            tracker.log_outer_loop(passed=bool(patch2.strip()))
+            if patch2.strip():
+                final_patch = patch2
+                final_failure = fail2
+            elif not patch1.strip():
+                final_patch = patch2
+                final_failure = fail2
 
-    resolved = bool(patch.strip())
-    tracker.log_outer_loop(passed=resolved)
-    tracker.log_failure_class(failure_class)
-    metrics = tracker.finish_task(resolved=resolved)
+            review_row["attempt2_patch_len"] = len(patch2)
+            review_row["attempt2_failure_class"] = fail2
 
-    log_path = output_dir / "plan_review_logs.jsonl"
-    with log_path.open("a", encoding="utf-8") as f:
-        for row in round_logs:
-            f.write(json.dumps(row, ensure_ascii=True) + "\n")
+    if review_row:
+        log_path = output_dir / "posthoc_review_logs.jsonl"
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(review_row, ensure_ascii=True) + "\n")
 
-    return metrics, patch
+    resolved = bool(final_patch.strip())
+    tracker.log_failure_class(final_failure)
+    return tracker.finish_task(resolved=resolved), final_patch
 
 
-def _execute_with_approved_plan(
+def _execute_guided_prompt(
     *,
     instance_id: str,
-    approved_plan: str,
+    repo_name: str,
     executor_model_name: str,
     executor_api_base: str | None,
+    reviewer_spec: Any | None,
     output_dir: Path,
     step_limit: int,
     task_timeout_seconds: int,
+    approval_confidence: float,
+    max_inner_loops: int,
 ) -> tuple[str, str | None]:
     exec_dir = output_dir / "execution_runs" / instance_id
     exec_dir.mkdir(parents=True, exist_ok=True)
+    review_log = exec_dir / "plan_review_logs.jsonl"
+    if review_log.exists():
+        review_log.unlink()
 
     instance_template = (
         "<pr_description>\n"
         "Consider the following PR description:\n"
         "{{task}}\n"
         "</pr_description>\n\n"
-        "<approved_plan>\n"
-        f"{approved_plan}\n"
-        "</approved_plan>\n\n"
         "<instructions>\n"
-        "You must follow the approved plan above while using shell commands to implement and verify the fix.\n"
+        "First explore the repository with shell commands, then produce <plan> tags for review.\n"
+        "After PLAN APPROVED, implement and verify the fix. The approved plan is guidance, not a strict lock.\n"
         "Hard requirements:\n"
         "1) Every response must include exactly one command block.\n"
         "2) Do NOT run status-only commands like echo \"done\".\n"
@@ -507,47 +675,52 @@ def _execute_with_approved_plan(
                 "drop_params": True,
             },
         },
-        "agent": {"instance_template": instance_template, "step_limit": step_limit, "cost_limit": 0.0},
+        "agent": {
+            "agent_class": "coder42.agent.GuidedAgent",
+            "system_template": SYSTEM_PROMPT_GUIDED,
+            "instance_template": instance_template,
+            "step_limit": step_limit,
+            "cost_limit": 0.0,
+            "reviewer_enabled": bool(reviewer_spec),
+            "reviewer_model_name": reviewer_spec.model_name if reviewer_spec else "",
+            "reviewer_provider": reviewer_spec.provider if reviewer_spec else "openrouter",
+            "reviewer_api_base": reviewer_spec.api_base if reviewer_spec else None,
+            "reviewer_max_tokens": int(reviewer_spec.max_tokens) if reviewer_spec else 1024,
+            "reviewer_input_cost_per_1m": float(reviewer_spec.input_cost_per_1m) if reviewer_spec else 0.0,
+            "reviewer_output_cost_per_1m": float(reviewer_spec.output_cost_per_1m) if reviewer_spec else 0.0,
+            "reviewer_repo_name": repo_name,
+            "approval_confidence": float(approval_confidence),
+            "max_inner_loops": int(max(1, max_inner_loops)),
+            "review_log_path": str(review_log),
+        },
         "environment": {"environment_class": "docker"},
     }
     if executor_api_base:
         override_cfg["model"]["model_kwargs"]["api_base"] = executor_api_base
 
-    override_path = exec_dir / "approved_plan_override.yaml"
+    override_path = exec_dir / "guided_prompt_override.yaml"
     override_path.write_text(yaml.safe_dump(override_cfg, sort_keys=False), encoding="utf-8")
 
-    cmd = [
-        "mini-extra",
-        "swebench",
-        "--subset",
-        "verified",
-        "--split",
-        "test",
-        "--workers",
-        "1",
-        "--output",
-        str(exec_dir),
-        "--filter",
-        _task_filter_regex([instance_id]),
-        "--config",
-        "swebench_backticks.yaml",
-        "--config",
-        str(override_path),
-    ]
-    ok, failure_class = _run_miniswebench_task(cmd=cmd, exec_dir=exec_dir, timeout_seconds=task_timeout_seconds)
-    if not ok:
+    traj_path, failure_class = _run_miniswebench_single_instance(
+        instance_id=instance_id,
+        exec_dir=exec_dir,
+        override_path=override_path,
+        timeout_seconds=task_timeout_seconds,
+        agent_class="coder42.agent.GuidedAgent",
+    )
+    if not traj_path:
         return "", failure_class
 
-    preds_path = exec_dir / "preds.json"
-    if not preds_path.exists():
-        return "", "missing_preds"
-    preds = json.loads(preds_path.read_text(encoding="utf-8"))
-    row = preds.get(instance_id, {})
-    patch = _normalize_patch_text(row.get("model_patch", "") or "")
-    return patch, failure_class
+    traj = json.loads(traj_path.read_text(encoding="utf-8"))
+    info = traj.get("info", {})
+    exit_status = str(info.get("exit_status", ""))
+    patch = _normalize_patch_text(str(info.get("submission", "") or ""))
+    if exit_status and exit_status != "Submitted" and not patch.strip():
+        return "", exit_status.lower()
+    return patch, None
 
 
-def _execute_standard_prompt(
+def _execute_standard_prompt_once(
     *,
     instance_id: str,
     executor_model_name: str,
@@ -555,15 +728,28 @@ def _execute_standard_prompt(
     output_dir: Path,
     step_limit: int,
     task_timeout_seconds: int,
-) -> tuple[str, str | None]:
-    exec_dir = output_dir / "execution_runs" / instance_id
+    hint_text: str | None = None,
+    run_suffix: str = "",
+) -> tuple[str, str | None, Path | None]:
+    run_instance_id = f"{instance_id}{run_suffix}" if run_suffix else instance_id
+    exec_dir = output_dir / "execution_runs" / run_instance_id
     exec_dir.mkdir(parents=True, exist_ok=True)
+
+    hint_block = ""
+    if hint_text:
+        hint_block = (
+            "<retry_hint>\n"
+            "A previous attempt may have missed something. Consider this guidance:\n"
+            f"{hint_text}\n"
+            "</retry_hint>\n\n"
+        )
 
     instance_template = (
         "<pr_description>\n"
         "Consider the following PR description:\n"
         "{{task}}\n"
         "</pr_description>\n\n"
+        f"{hint_block}"
         "<instructions>\n"
         "Use shell commands to investigate, implement, and verify the fix.\n"
         "Hard requirements:\n"
@@ -582,7 +768,12 @@ def _execute_standard_prompt(
             "cost_tracking": "ignore_errors",
             "model_kwargs": {"temperature": 0.0, "drop_params": True},
         },
-        "agent": {"instance_template": instance_template, "step_limit": step_limit, "cost_limit": 0.0},
+        "agent": {
+            "agent_class": "coder42.agent.RobustDefaultAgent",
+            "instance_template": instance_template,
+            "step_limit": step_limit,
+            "cost_limit": 0.0,
+        },
         "environment": {"environment_class": "docker"},
     }
     if executor_api_base:
@@ -591,34 +782,44 @@ def _execute_standard_prompt(
     override_path = exec_dir / "standard_prompt_override.yaml"
     override_path.write_text(yaml.safe_dump(override_cfg, sort_keys=False), encoding="utf-8")
 
-    cmd = [
-        "mini-extra",
-        "swebench",
-        "--subset",
-        "verified",
-        "--split",
-        "test",
-        "--workers",
-        "1",
-        "--output",
-        str(exec_dir),
-        "--filter",
-        _task_filter_regex([instance_id]),
-        "--config",
-        "swebench_backticks.yaml",
-        "--config",
-        str(override_path),
-    ]
-    ok, failure_class = _run_miniswebench_task(cmd=cmd, exec_dir=exec_dir, timeout_seconds=task_timeout_seconds)
-    if not ok:
-        return "", failure_class
+    traj_path, failure_class = _run_miniswebench_single_instance(
+        instance_id=instance_id,
+        exec_dir=exec_dir,
+        override_path=override_path,
+        timeout_seconds=task_timeout_seconds,
+        agent_class="coder42.agent.RobustDefaultAgent",
+    )
+    if not traj_path:
+        return "", failure_class, None
 
-    preds_path = exec_dir / "preds.json"
-    if not preds_path.exists():
-        return "", "missing_preds"
-    preds = json.loads(preds_path.read_text(encoding="utf-8"))
-    row = preds.get(instance_id, {})
-    patch = _normalize_patch_text(row.get("model_patch", "") or "")
+    traj = json.loads(traj_path.read_text(encoding="utf-8"))
+    info = traj.get("info", {})
+    exit_status = str(info.get("exit_status", ""))
+    patch = _normalize_patch_text(str(info.get("submission", "") or ""))
+    if exit_status and exit_status != "Submitted" and not patch.strip():
+        return "", exit_status.lower(), traj_path
+    return patch, None, traj_path
+
+
+def _execute_standard_prompt(
+    *,
+    instance_id: str,
+    executor_model_name: str,
+    executor_api_base: str | None,
+    output_dir: Path,
+    step_limit: int,
+    task_timeout_seconds: int,
+) -> tuple[str, str | None]:
+    patch, failure_class, _traj = _execute_standard_prompt_once(
+        instance_id=instance_id,
+        executor_model_name=executor_model_name,
+        executor_api_base=executor_api_base,
+        output_dir=output_dir,
+        step_limit=step_limit,
+        task_timeout_seconds=task_timeout_seconds,
+        hint_text=None,
+        run_suffix="",
+    )
     return patch, failure_class
 
 
@@ -740,6 +941,22 @@ async def run_experiment(
             continue
         pending_tasks.append(task)
 
+    def _flush_outputs() -> None:
+        with metrics_path.open("w", encoding="utf-8") as f:
+            for m in results:
+                f.write(json.dumps(asdict(m), ensure_ascii=True) + "\n")
+
+        with predictions_path.open("w", encoding="utf-8") as f:
+            for task_row in tasks:
+                row_instance_id, _problem_statement, _repo, _difficulty = _safe_get_task_fields(task_row)
+                f.write(
+                    json.dumps(
+                        {"instance_id": row_instance_id, "model_patch": predictions.get(row_instance_id, "")},
+                        ensure_ascii=True,
+                    )
+                    + "\n"
+                )
+
     def _run_task_blocking(task: dict) -> tuple[TaskMetrics, str]:
         local_tracker = TaskTracker(output_jsonl=None)
         instance_id, _problem_statement, repo, difficulty = _safe_get_task_fields(task)
@@ -747,6 +964,10 @@ async def run_experiment(
             if experiment_config.experiment.prompt_profile == "guided":
                 return asyncio.run(
                     _run_single_task_guided_probe(task, experiment_config, models_config, local_tracker, output_dir)
+                )
+            if experiment_config.experiment.prompt_profile == "posthoc_retry":
+                return asyncio.run(
+                    _run_single_task_posthoc_retry(task, experiment_config, models_config, local_tracker, output_dir)
                 )
             return asyncio.run(_run_single_task_stub(task, experiment_config, models_config, local_tracker, output_dir))
         except Exception as exc:  # pragma: no cover - safeguard path
@@ -772,27 +993,28 @@ async def run_experiment(
             return metrics, ""
 
     workers = max(1, int(experiment_config.runtime.task_workers))
-    sem = asyncio.Semaphore(workers)
-
-    async def _run_with_limit(task: dict) -> tuple[TaskMetrics, str]:
-        async with sem:
-            return await asyncio.to_thread(_run_task_blocking, task)
-
-    if pending_tasks:
-        coro_tasks = [_run_with_limit(task) for task in pending_tasks]
-        for fut in asyncio.as_completed(coro_tasks):
-            metrics, patch = await fut
+    if workers == 1:
+        for task in pending_tasks:
+            metrics, patch = _run_task_blocking(task)
             results.append(metrics)
             predictions[metrics.instance_id] = patch
+            _flush_outputs()
+    else:
+        sem = asyncio.Semaphore(workers)
 
-    with metrics_path.open("w", encoding="utf-8") as f:
-        for m in results:
-            f.write(json.dumps(asdict(m), ensure_ascii=True) + "\n")
+        async def _run_with_limit(task: dict) -> tuple[TaskMetrics, str]:
+            async with sem:
+                return await asyncio.to_thread(_run_task_blocking, task)
 
-    with predictions_path.open("w", encoding="utf-8") as f:
-        for task in tasks:
-            instance_id, _problem_statement, _repo, _difficulty = _safe_get_task_fields(task)
-            f.write(json.dumps({"instance_id": instance_id, "model_patch": predictions.get(instance_id, "")}, ensure_ascii=True) + "\n")
+        if pending_tasks:
+            coro_tasks = [_run_with_limit(task) for task in pending_tasks]
+            for fut in asyncio.as_completed(coro_tasks):
+                metrics, patch = await fut
+                results.append(metrics)
+                predictions[metrics.instance_id] = patch
+                _flush_outputs()
+
+    _flush_outputs()
 
     with (output_dir / "metrics_snapshot.json").open("w", encoding="utf-8") as f:
         json.dump([asdict(m) for m in results], f, indent=2)
