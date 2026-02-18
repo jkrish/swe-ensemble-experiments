@@ -17,7 +17,11 @@ from datasets import load_dataset
 from litellm import completion
 
 from coder42.config import ExperimentConfig, ModelsConfig
-from coder42.prompts import REVIEWER_POSTHOC_PROMPT, SYSTEM_PROMPT_GUIDED
+from coder42.prompts import (
+    REVIEWER_POSTHOC_PROMPT,
+    REVIEWER_POSTHOC_SCOPED_INSTANCE_TEMPLATE,
+    SYSTEM_PROMPT_GUIDED,
+)
 from coder42.tracker import TaskMetrics, TaskTracker
 
 
@@ -457,6 +461,60 @@ def _invoke_posthoc_reviewer(
     raise RuntimeError(f"Posthoc reviewer call failed after retries: {last_error}")
 
 
+def _invoke_posthoc_reviewer_scoped(
+    *,
+    instance_id: str,
+    reviewer_spec: Any,
+    problem_statement: str,
+    repo_name: str,
+    patch_text: str,
+    trajectory_summary: str,
+    output_dir: Path,
+    model_timeout_seconds: int,
+) -> tuple[dict, str, int, int]:
+    probe_dir = output_dir / "execution_runs" / f"{instance_id}_reviewer_scoped"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    instance_template = REVIEWER_POSTHOC_SCOPED_INSTANCE_TEMPLATE.format(
+        problem_statement=problem_statement,
+        repo_name=repo_name,
+        patch_text=(patch_text[:12000] if patch_text else "(empty patch)"),
+        trajectory_summary=trajectory_summary[:4000],
+    )
+    step_limit = 10
+    override_cfg = {
+        "model": {
+            "model_name": reviewer_spec.model_name,
+            "model_class": "litellm_textbased",
+            "cost_tracking": "ignore_errors",
+            "model_kwargs": {"temperature": 0.0, "drop_params": True},
+        },
+        "agent": {
+            "agent_class": "coder42.agent.RobustDefaultAgent",
+            "instance_template": instance_template,
+            "step_limit": step_limit,
+            "cost_limit": 0.0,
+        },
+        "environment": {"environment_class": "docker"},
+    }
+    if reviewer_spec.api_base:
+        override_cfg["model"]["model_kwargs"]["api_base"] = reviewer_spec.api_base
+    override_path = probe_dir / "reviewer_scoped_override.yaml"
+    override_path.write_text(yaml.safe_dump(override_cfg, sort_keys=False), encoding="utf-8")
+    traj_path, fail = _run_miniswebench_single_instance(
+        instance_id=instance_id,
+        exec_dir=probe_dir,
+        override_path=override_path,
+        timeout_seconds=max(180, min(600, model_timeout_seconds * 3)),
+        agent_class="coder42.agent.RobustDefaultAgent",
+    )
+    if not traj_path:
+        raise RuntimeError(f"Scoped reviewer probe failed: {fail}")
+    traj = json.loads(traj_path.read_text(encoding="utf-8"))
+    raw = str(traj.get("info", {}).get("submission", "") or "").strip()
+    parsed = _parse_posthoc_review_response(raw)
+    return parsed, raw, 0, 0
+
+
 async def _run_single_task_guided_probe(
     task: dict,
     exp: ExperimentConfig,
@@ -561,16 +619,41 @@ async def _run_single_task_posthoc_retry(
             except Exception:
                 traj_summary = "trajectory_unavailable"
 
-        parsed, raw, in_tok, out_tok = _invoke_posthoc_reviewer(
-            reviewer_spec=reviewer_spec,
-            problem_statement=problem_statement,
-            repo_name=repo,
-            patch_text=patch1,
-            trajectory_summary=traj_summary,
-            model_timeout_seconds=exp.runtime.model_timeout_seconds,
-            model_max_retries=exp.runtime.model_max_retries,
-            retry_backoff_seconds=exp.runtime.retry_backoff_seconds,
-        )
+        use_scoped_probe = exp.experiment.prompt_profile == "posthoc_retry_scoped"
+        try:
+            if use_scoped_probe:
+                parsed, raw, in_tok, out_tok = _invoke_posthoc_reviewer_scoped(
+                    instance_id=instance_id,
+                    reviewer_spec=reviewer_spec,
+                    problem_statement=problem_statement,
+                    repo_name=repo,
+                    patch_text=patch1,
+                    trajectory_summary=traj_summary,
+                    output_dir=output_dir,
+                    model_timeout_seconds=exp.runtime.model_timeout_seconds,
+                )
+            else:
+                parsed, raw, in_tok, out_tok = _invoke_posthoc_reviewer(
+                    reviewer_spec=reviewer_spec,
+                    problem_statement=problem_statement,
+                    repo_name=repo,
+                    patch_text=patch1,
+                    trajectory_summary=traj_summary,
+                    model_timeout_seconds=exp.runtime.model_timeout_seconds,
+                    model_max_retries=exp.runtime.model_max_retries,
+                    retry_backoff_seconds=exp.runtime.retry_backoff_seconds,
+                )
+        except Exception:
+            parsed, raw, in_tok, out_tok = _invoke_posthoc_reviewer(
+                reviewer_spec=reviewer_spec,
+                problem_statement=problem_statement,
+                repo_name=repo,
+                patch_text=patch1,
+                trajectory_summary=traj_summary,
+                model_timeout_seconds=exp.runtime.model_timeout_seconds,
+                model_max_retries=exp.runtime.model_max_retries,
+                retry_backoff_seconds=exp.runtime.retry_backoff_seconds,
+            )
         decision = parsed["decision"]
         confidence = float(parsed["confidence"])
         reason = str(parsed["reason"] or "")
@@ -884,6 +967,28 @@ def _load_existing_metrics(path: Path) -> dict[str, TaskMetrics]:
     return out
 
 
+def _write_run_status(
+    *,
+    path: Path,
+    experiment_name: str,
+    expected_tasks: int,
+    metrics_written: int,
+    non_empty_patches: int,
+    pending_instance_ids: list[str],
+    completed: bool,
+) -> None:
+    payload = {
+        "experiment_name": experiment_name,
+        "expected_tasks": int(expected_tasks),
+        "metrics_written": int(metrics_written),
+        "non_empty_patches": int(non_empty_patches),
+        "pending_instance_ids": list(pending_instance_ids),
+        "completed": bool(completed),
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def _require_provider_keys(exp: ExperimentConfig, models: ModelsConfig) -> None:
     required: list[tuple[str, str]] = []
     executor_spec = models.models[exp.executor.model]
@@ -915,6 +1020,7 @@ async def run_experiment(
     output_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = output_dir / "metrics.jsonl"
     predictions_path = output_dir / "predictions.jsonl"
+    run_status_path = output_dir / "run_status.json"
 
     _require_provider_keys(experiment_config, models_config)
 
@@ -941,6 +1047,16 @@ async def run_experiment(
             continue
         pending_tasks.append(task)
 
+    _write_run_status(
+        path=run_status_path,
+        experiment_name=experiment_config.experiment.name,
+        expected_tasks=len(tasks),
+        metrics_written=len(results),
+        non_empty_patches=sum(1 for v in predictions.values() if str(v or "").strip()),
+        pending_instance_ids=[_safe_get_task_fields(t)[0] for t in pending_tasks],
+        completed=False,
+    )
+
     def _flush_outputs() -> None:
         with metrics_path.open("w", encoding="utf-8") as f:
             for m in results:
@@ -956,6 +1072,17 @@ async def run_experiment(
                     )
                     + "\n"
                 )
+        done_ids = {m.instance_id for m in results}
+        pending_ids = [_safe_get_task_fields(task_row)[0] for task_row in tasks if _safe_get_task_fields(task_row)[0] not in done_ids]
+        _write_run_status(
+            path=run_status_path,
+            experiment_name=experiment_config.experiment.name,
+            expected_tasks=len(tasks),
+            metrics_written=len(results),
+            non_empty_patches=sum(1 for v in predictions.values() if str(v or "").strip()),
+            pending_instance_ids=pending_ids,
+            completed=False,
+        )
 
     def _run_task_blocking(task: dict) -> tuple[TaskMetrics, str]:
         local_tracker = TaskTracker(output_jsonl=None)
@@ -965,7 +1092,7 @@ async def run_experiment(
                 return asyncio.run(
                     _run_single_task_guided_probe(task, experiment_config, models_config, local_tracker, output_dir)
                 )
-            if experiment_config.experiment.prompt_profile == "posthoc_retry":
+            if experiment_config.experiment.prompt_profile in {"posthoc_retry", "posthoc_retry_scoped"}:
                 return asyncio.run(
                     _run_single_task_posthoc_retry(task, experiment_config, models_config, local_tracker, output_dir)
                 )
@@ -1015,6 +1142,15 @@ async def run_experiment(
                 _flush_outputs()
 
     _flush_outputs()
+    _write_run_status(
+        path=run_status_path,
+        experiment_name=experiment_config.experiment.name,
+        expected_tasks=len(tasks),
+        metrics_written=len(results),
+        non_empty_patches=sum(1 for v in predictions.values() if str(v or "").strip()),
+        pending_instance_ids=[],
+        completed=True,
+    )
 
     with (output_dir / "metrics_snapshot.json").open("w", encoding="utf-8") as f:
         json.dump([asdict(m) for m in results], f, indent=2)
