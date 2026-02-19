@@ -1,6 +1,39 @@
 # swe-ensemble-experiments
 
-Benchmark scaffolding for SWE-bench Verified focused on the A/B/C/D pipeline.
+Cost/performance experiments on SWE-bench Verified, focused on whether
+low-cost model ensembles can outperform single-model execution for practical
+software issue resolution.
+
+## Hypothesis
+
+In mature repositories with strong tests, a cheap two-stage ensemble can beat
+single-model execution on cost-adjusted outcomes:
+
+- Run two low-cost strategies (`A` and `D`) on the same issue.
+- Use test outcomes to pick the best patch.
+- Escalate only unresolved cases to a more expensive frontier model.
+
+The central claim is that review/retry does not just improve average quality,
+it changes *which tasks* get solved, creating useful diversity across cheap
+attempts.
+
+## Initial Results (Mixed 100, strict)
+
+Source: `results/runs/mixed100_no_astropy_abd_strict_20260219_1/final_report_mixed100_no_astropy_abd_strict_20260219_1.md`
+
+- `A` (MiniMax executor only): `39%` resolved at `$0.0198` avg cost/task.
+- `D` (MiniMax + Haiku scoped posthoc retry): `41%` resolved at `$0.0551`.
+- `A∪D` (run both, keep best patch): `48%` resolved at `$0.0749`.
+- `B` (Haiku executor only): `25%` resolved at `$0.0705`.
+
+Observed overlap supports the diversity hypothesis:
+
+- `A∩D = 32`
+- `A-only = 6`
+- `D-only = 7`
+
+Interpretation: `A` is best on pure cost efficiency, `D` adds modest raw lift,
+and running both gives the strongest low-cost frontier in this slice.
 
 ## Pipeline configs
 
