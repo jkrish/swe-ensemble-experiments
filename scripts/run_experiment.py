@@ -1,4 +1,4 @@
-"""Run coder42 experiments from config."""
+"""Run swe-ensemble-experiments experiments from config."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ console = Console()
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run coder42 experiment")
+    parser = argparse.ArgumentParser(description="Run swe-ensemble-experiments experiment")
     parser.add_argument("--config", required=True, help="Path to phase config YAML")
     parser.add_argument("--models", default="configs/models.yaml", help="Path to models YAML")
     parser.add_argument("--output", default="results/run", help="Output directory")
@@ -63,9 +63,9 @@ def main() -> None:
     generate_pareto_chart(
         summary_df,
         output_root / "pareto.png",
-        title="coder42 Phase: Cost vs Quality on SWE-bench Verified",
+        title="swe-ensemble-experiments Phase: Cost vs Quality on SWE-bench Verified",
     )
-    generate_results_markdown(summary_df, output_root / "RESULTS.md", "coder42 Results")
+    generate_results_markdown(summary_df, output_root / "RESULTS.md", "swe-ensemble-experiments Results")
 
     console.print(f"[green]Done.[/green] Summary: {output_root / 'summary.csv'}")
 

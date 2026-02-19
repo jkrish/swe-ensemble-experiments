@@ -1,5 +1,5 @@
 [project]
-name = "coder42"
+name = "swe-ensemble-experiments"
 version = "0.1.0"
 description = "Pareto-optimal LLM collaboration benchmark for SWE-bench"
 readme = "README.md"
@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
-coder42 = "coder42.cli:main"
+swe-ensemble-experiments = "coder42.cli:main"
 
 [build-system]
 requires = ["setuptools>=70", "wheel"]

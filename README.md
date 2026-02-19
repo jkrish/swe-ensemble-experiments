@@ -1,4 +1,4 @@
-# coder42
+# swe-ensemble-experiments
 
 Benchmark scaffolding for SWE-bench Verified focused on the A/B/C/D pipeline.
 

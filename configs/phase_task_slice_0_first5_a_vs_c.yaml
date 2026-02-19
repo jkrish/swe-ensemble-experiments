@@ -1,5 +1,5 @@
 phase: "task_slice_0_first5"
-description: "A vs C on first 5 tasks with shared coder42 wrapper"
+description: "A vs C on first 5 tasks with shared swe-ensemble-experiments wrapper"
 
 task_ids:
   - "astropy__astropy-12907"

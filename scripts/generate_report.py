@@ -9,7 +9,7 @@ from coder42.report import generate_pareto_chart, generate_results_markdown, gen
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Generate coder42 report")
+    parser = argparse.ArgumentParser(description="Generate swe-ensemble-experiments report")
     parser.add_argument("--input", required=True, help="Run root containing per-config directories")
     parser.add_argument("--output", required=True, help="Markdown output path")
     return parser.parse_args()
@@ -25,8 +25,12 @@ def main() -> None:
         all_metrics.extend(load_metrics_jsonl(metrics_file))
 
     summary = generate_summary_csv(all_metrics, run_root / "summary.csv")
-    generate_pareto_chart(summary, run_root / "pareto.png", "coder42 Phase: Cost vs Quality on SWE-bench Verified")
-    generate_results_markdown(summary, output_md, "coder42 Results")
+    generate_pareto_chart(
+        summary,
+        run_root / "pareto.png",
+        "swe-ensemble-experiments Phase: Cost vs Quality on SWE-bench Verified",
+    )
+    generate_results_markdown(summary, output_md, "swe-ensemble-experiments Results")
 
 
 if __name__ == "__main__":

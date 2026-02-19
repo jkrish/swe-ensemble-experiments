@@ -1,4 +1,4 @@
-"""Reporting utilities for coder42 experiments."""
+"""Reporting utilities for swe-ensemble-experiments."""
 
 from __future__ import annotations
 
