@@ -1,0 +1,15 @@
+model:
+  model_name: "openrouter/qwen/qwen3-coder-plus"
+  model_class: "litellm_textbased"
+  cost_tracking: "ignore_errors"
+  model_kwargs:
+    api_base: "https://openrouter.ai/api/v1"
+    temperature: 0.0
+    drop_params: true
+
+agent:
+  step_limit: 30
+  cost_limit: 2.0
+
+environment:
+  environment_class: docker

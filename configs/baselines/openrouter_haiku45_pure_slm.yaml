@@ -1,0 +1,30 @@
+experiment:
+  name: "openrouter_haiku45_pure_slm"
+  description: "OpenRouter Haiku 4.5 with standard prompt and no reviewer"
+  prompt_profile: "standard"
+
+executor:
+  model: haiku-openrouter
+
+reviewer:
+  enabled: false
+
+escalation:
+  enabled: false
+
+loop:
+  max_inner_loops: 0
+  max_outer_loops: 1
+
+swebench:
+  dataset: "SWE-bench/SWE-bench_Verified"
+  split: "test"
+  environment: docker
+
+runtime:
+  step_limit: 30
+  task_workers: 10
+  task_timeout_seconds: 360
+  model_timeout_seconds: 90
+  model_max_retries: 2
+  retry_backoff_seconds: 1

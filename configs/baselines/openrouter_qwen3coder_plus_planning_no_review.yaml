@@ -1,0 +1,23 @@
+experiment:
+  name: "openrouter_qwen3coder_plus_planning_no_review"
+  description: "OpenRouter Qwen3-Coder-Plus with guided planning and no reviewer"
+  prompt_profile: "guided"
+
+executor:
+  model: qwen3-coder-plus-openrouter
+
+reviewer:
+  enabled: false
+
+escalation:
+  enabled: false
+
+loop:
+  max_inner_loops: 1
+  max_outer_loops: 1
+  approval_confidence: 0.6
+
+swebench:
+  dataset: "SWE-bench/SWE-bench_Verified"
+  split: "test"
+  environment: docker

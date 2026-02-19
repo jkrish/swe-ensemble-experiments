@@ -1,0 +1,13 @@
+phase: "task_slice_0_last5"
+description: "A vs C on last 5 tasks from task_slice_0"
+
+task_ids:
+  - "astropy__astropy-13579"
+  - "astropy__astropy-13977"
+  - "astropy__astropy-14096"
+  - "astropy__astropy-14182"
+  - "astropy__astropy-14309"
+
+configs_to_run:
+  - baselines/openrouter_qwen3coder_plus_pure_slm.yaml
+  - baselines/openrouter_qwen3coder_plus_haiku_review.yaml

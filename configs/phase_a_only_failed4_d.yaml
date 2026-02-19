@@ -1,0 +1,9 @@
+phase: a_only_failed4_d
+description: D-only rerun on 4 tasks that A solved and D previously missed
+task_ids:
+- astropy__astropy-12907
+- django__django-10880
+- pallets__flask-5014
+- sphinx-doc__sphinx-10466
+configs_to_run:
+- baselines/openrouter_minimax_m25_haiku_posthoc_retry_scoped.yaml

@@ -1,0 +1,24 @@
+experiment:
+  name: "slm_self_review"
+  description: "Qwen3-4B reviews its own plan"
+  prompt_profile: "guided"
+
+executor:
+  model: qwen3-4b
+
+reviewer:
+  model: qwen3-4b
+  enabled: true
+
+escalation:
+  enabled: false
+
+loop:
+  max_inner_loops: 3
+  max_outer_loops: 2
+  approval_confidence: 0.6
+
+swebench:
+  dataset: "SWE-bench/SWE-bench_Verified"
+  split: "test"
+  environment: docker

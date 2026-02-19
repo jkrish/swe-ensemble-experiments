@@ -1,0 +1,31 @@
+phase: 1
+description: "20 tasks - proof of concept"
+
+task_ids:
+  - "django__django-11099"
+  - "django__django-11283"
+  - "django__django-11620"
+  - "sympy__sympy-13480"
+  - "sympy__sympy-13647"
+  - "requests__requests-1963"
+  - "flask__flask-4045"
+  - "pylint__pylint-4551"
+  - "django__django-12708"
+  - "django__django-13230"
+  - "django__django-14017"
+  - "sympy__sympy-14317"
+  - "scikit-learn__scikit-learn-13241"
+  - "scikit-learn__scikit-learn-13779"
+  - "matplotlib__matplotlib-23913"
+  - "astropy__astropy-12907"
+  - "django__django-15400"
+  - "sympy__sympy-18199"
+  - "scikit-learn__scikit-learn-25570"
+  - "matplotlib__matplotlib-25332"
+
+configs_to_run:
+  - baselines/pure_slm.yaml
+  - baselines/slm_planning_no_review.yaml
+  - baselines/slm_self_review.yaml
+  - baselines/slm_haiku.yaml
+  - baselines/pure_sonnet.yaml

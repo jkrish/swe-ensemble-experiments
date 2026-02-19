@@ -1,0 +1,13 @@
+phase: "task_slice_0_first5"
+description: "A vs C on first 5 tasks with shared swe-ensemble-experiments wrapper"
+
+task_ids:
+  - "astropy__astropy-12907"
+  - "astropy__astropy-13033"
+  - "astropy__astropy-13236"
+  - "astropy__astropy-13398"
+  - "astropy__astropy-13453"
+
+configs_to_run:
+  - baselines/openrouter_qwen3coder_plus_pure_slm.yaml
+  - baselines/openrouter_qwen3coder_plus_haiku_review.yaml

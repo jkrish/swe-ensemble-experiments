@@ -1,0 +1,26 @@
+experiment:
+  name: "slm_haiku"
+  description: "Qwen3-4B executor with Haiku guidance"
+  prompt_profile: "guided"
+
+executor:
+  model: qwen3-4b
+
+reviewer:
+  model: haiku
+  enabled: true
+
+escalation:
+  model: sonnet-escalation
+  enabled: true
+
+loop:
+  max_inner_loops: 3
+  max_outer_loops: 2
+  approval_confidence: 0.6
+  escalation_confidence: 0.3
+
+swebench:
+  dataset: "SWE-bench/SWE-bench_Verified"
+  split: "test"
+  environment: docker

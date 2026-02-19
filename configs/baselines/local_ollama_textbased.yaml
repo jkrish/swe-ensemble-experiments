@@ -1,0 +1,15 @@
+model:
+  model_name: "ollama/qwen3:4b-16k"
+  model_class: "litellm_textbased"
+  cost_tracking: "ignore_errors"
+  model_kwargs:
+    api_base: "http://localhost:11434"
+    temperature: 0.0
+    drop_params: true
+
+agent:
+  step_limit: 80
+  cost_limit: 0.0
+
+environment:
+  environment_class: docker
