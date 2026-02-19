@@ -119,6 +119,18 @@ uv run python scripts/run_experiment.py \
 - Generated benchmark artifacts are ignored by default (`results/runs`, `logs`, harness outputs).
 - Keep API keys in environment variables only.
 
+## Future Directions
+
+- Test whether a local `~3B` executor plus a stronger reviewer can beat larger
+  open models on cost-per-resolved issue.
+- Add a new first-stage ensemble variant where the `3B` model attempts a cheap
+  first pass, then escalates to `A`/`D`/frontier only when needed.
+- Evaluate role specialization explicitly: weak executor + strong reviewer
+  versus strong executor alone.
+- Investigate improving small-model tool use via constrained action formats,
+  deterministic tool-call adapters, and trajectory-based fine-tuning (e.g.
+  Gemma function-calling variants).
+
 ## License
 
 MIT
