@@ -42,6 +42,11 @@ and running both gives the strongest low-cost frontier in this slice.
 - `C`: MiniMax + Haiku review (`openrouter_minimax_m25_haiku_review`)
 - `D`: MiniMax + Haiku posthoc scoped retry (`openrouter_minimax_m25_haiku_posthoc_retry_scoped`)
 
+`Scoped posthoc retry` means: after an initial patch is generated, a reviewer
+model inspects only the candidate diff and targeted code context, returns
+focused feedback, and the executor gets one constrained retry using that
+feedback.
+
 ## Repo layout
 
 - `src/coder42/`: runner, agents, reviewer, tracker, report generation
