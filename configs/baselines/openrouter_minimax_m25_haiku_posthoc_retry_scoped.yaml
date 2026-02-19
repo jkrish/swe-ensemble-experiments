@@ -27,7 +27,7 @@ swebench:
 runtime:
   step_limit: 30
   task_workers: 10
-  task_timeout_seconds: 360
-  model_timeout_seconds: 90
-  model_max_retries: 2
+  task_timeout_seconds: 480
+  model_timeout_seconds: 120
+  model_max_retries: 3
   retry_backoff_seconds: 1

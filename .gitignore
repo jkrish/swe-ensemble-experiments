@@ -205,3 +205,17 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# coder42 generated artifacts
+logs/
+results/runs/
+results/**/execution_runs/
+results/**/harness_eval*/
+results/**/harness_ready/
+results/**/task_report.csv
+results/**/task_report.md
+results/**/config_rollup.csv
+openrouter__*.json
+
+# keep placeholder directories
+!results/.gitkeep

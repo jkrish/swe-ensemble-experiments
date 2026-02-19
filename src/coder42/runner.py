@@ -235,6 +235,45 @@ def _normalize_patch_text(patch: str) -> str:
     return normalized
 
 
+def _coerce_message_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text", "") or ""))
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        return str(content.get("text", "") or "")
+    return str(content)
+
+
+def _extract_patch_from_traj(traj: dict[str, Any]) -> str:
+    info = traj.get("info", {})
+    patch = _normalize_patch_text(str(info.get("submission", "") or ""))
+    if patch.strip():
+        return patch
+
+    messages = traj.get("messages", [])
+    for msg in reversed(messages):
+        role = str(msg.get("role", "") or "")
+        content = _coerce_message_text(msg.get("content"))
+        if role == "exit" and "diff --git " in content:
+            return _normalize_patch_text(content)
+
+    for msg in reversed(messages):
+        content = _coerce_message_text(msg.get("content"))
+        idx = content.find("diff --git ")
+        if idx >= 0:
+            return _normalize_patch_text(content[idx:])
+    return ""
+
+
 def _instance_image_ref(instance_id: str) -> str:
     org, slug = instance_id.split("__", 1)
     return f"docker.io/swebench/sweb.eval.x86_64.{org}_1776_{slug}:latest"
@@ -558,6 +597,22 @@ def _parse_posthoc_review_response(text: str) -> dict:
     return {"decision": decision, "confidence": confidence, "reason": reason, "key_hint": key_hint}
 
 
+def _guard_posthoc_decision(
+    *,
+    decision: str,
+    reason: str,
+    patch_text: str,
+    reviewer_exit_status: str = "",
+) -> tuple[str, str]:
+    if not patch_text.strip():
+        return decision, reason
+    low_reason = (reason or "").lower()
+    low_status = (reviewer_exit_status or "").lower()
+    if "invalid reviewer json" in low_reason or low_status == "limitsexceeded":
+        return "accept", "Reviewer failed to return reliable guidance; keeping attempt-1 patch."
+    return decision, reason
+
+
 def _invoke_posthoc_reviewer(
     *,
     reviewer_spec: Any,
@@ -828,6 +883,12 @@ async def _run_single_task_posthoc_retry(
         confidence = float(parsed["confidence"])
         reason = str(parsed["reason"] or "")
         key_hint = str(parsed["key_hint"] or "")
+        decision, reason = _guard_posthoc_decision(
+            decision=decision,
+            reason=reason,
+            patch_text=patch1,
+            reviewer_exit_status=reviewer_exit_status,
+        )
         tracker.log_review(
             verdict="approve" if decision == "accept" else "revise",
             confidence=confidence,
@@ -882,6 +943,9 @@ async def _run_single_task_posthoc_retry(
 
             review_row["attempt2_patch_len"] = len(patch2)
             review_row["attempt2_failure_class"] = fail2
+            if patch1.strip() and not final_patch.strip():
+                final_patch = patch1
+                final_failure = fail1
 
     if review_row:
         log_path = output_dir / "posthoc_review_logs.jsonl"
@@ -1046,6 +1110,12 @@ async def _run_single_task_posthoc_retry_reuse_env(
             confidence = float(parsed.get("confidence", 0.0) or 0.0)
             reason = str(parsed.get("reason", "") or "")
             key_hint = str(parsed.get("key_hint", "") or "")
+            decision, reason = _guard_posthoc_decision(
+                decision=decision,
+                reason=reason,
+                patch_text=patch1,
+                reviewer_exit_status=review_status,
+            )
             tracker.log_review(
                 verdict="approve" if decision == "accept" else "revise",
                 confidence=confidence,
@@ -1114,6 +1184,9 @@ async def _run_single_task_posthoc_retry_reuse_env(
                     final_failure = fail2
                 review_row["attempt2_patch_len"] = len(patch2)
                 review_row["attempt2_failure_class"] = fail2
+                if patch1.strip() and not final_patch.strip():
+                    final_patch = patch1
+                    final_failure = fail1
 
             log_path = output_dir / "posthoc_review_logs.jsonl"
             with log_path.open("a", encoding="utf-8") as f:
@@ -1198,7 +1271,7 @@ def _execute_guided_prompt(
     traj = json.loads(traj_path.read_text(encoding="utf-8"))
     info = traj.get("info", {})
     exit_status = str(info.get("exit_status", ""))
-    patch = _normalize_patch_text(str(info.get("submission", "") or ""))
+    patch = _extract_patch_from_traj(traj)
     if exit_status and exit_status != "Submitted" and not patch.strip():
         return "", exit_status.lower(), traj_path
     return patch, None, traj_path
@@ -1263,7 +1336,7 @@ def _execute_standard_prompt_once(
     traj = json.loads(traj_path.read_text(encoding="utf-8"))
     info = traj.get("info", {})
     exit_status = str(info.get("exit_status", ""))
-    patch = _normalize_patch_text(str(info.get("submission", "") or ""))
+    patch = _extract_patch_from_traj(traj)
     if exit_status and exit_status != "Submitted" and not patch.strip():
         return "", exit_status.lower(), traj_path
     return patch, None, traj_path

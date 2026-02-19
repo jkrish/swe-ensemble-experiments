@@ -3,7 +3,9 @@ import re
 from coder42.runner import (
     _build_guided_instance_template,
     _build_standard_instance_template,
+    _extract_patch_from_traj,
     _extract_usage_from_traj,
+    _guard_posthoc_decision,
     _task_filter_regex,
 )
 
@@ -67,3 +69,27 @@ def test_extract_usage_from_traj_falls_back_to_model_pricing() -> None:
     assert out_tok == 500
     # (2000/1e6)*2 + (500/1e6)*8 = 0.008
     assert abs(cost - 0.008) < 1e-12
+
+
+def test_extract_patch_from_traj_uses_exit_message_diff_when_submission_missing() -> None:
+    traj = {
+        "info": {"exit_status": "LimitsExceeded", "submission": ""},
+        "messages": [
+            {"role": "assistant", "content": "working..."},
+            {"role": "exit", "content": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,1 +1,1 @@\n-x\n+y\n"},
+        ],
+    }
+    patch = _extract_patch_from_traj(traj)
+    assert patch.startswith("diff --git a/a.py b/a.py")
+    assert "\n+y\n" in patch
+
+
+def test_guard_posthoc_decision_keeps_attempt1_when_reviewer_output_invalid() -> None:
+    decision, reason = _guard_posthoc_decision(
+        decision="retry",
+        reason="Invalid reviewer JSON; defaulting to retry.",
+        patch_text="diff --git a/a.py b/a.py\n...",
+        reviewer_exit_status="LimitsExceeded",
+    )
+    assert decision == "accept"
+    assert "keeping attempt-1 patch" in reason.lower()

@@ -1,0 +1,18 @@
+phase: "django_slice_10_a_d"
+description: "A/D on first 10 Django tasks"
+
+task_ids:
+  - "django__django-10097"
+  - "django__django-10554"
+  - "django__django-10880"
+  - "django__django-10914"
+  - "django__django-10973"
+  - "django__django-10999"
+  - "django__django-11066"
+  - "django__django-11087"
+  - "django__django-11095"
+  - "django__django-11099"
+
+configs_to_run:
+  - baselines/openrouter_minimax_m25_pure_slm.yaml
+  - baselines/openrouter_minimax_m25_haiku_posthoc_retry_scoped.yaml
